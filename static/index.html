@@ -22,23 +22,28 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px;borde
 <input id="amount" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required>
 <input id="category" placeholder="Category / note"><input id="remarks" placeholder="Remarks">
 <button>Add</button></form><div id="err"></div></div>
+<div class="card" style="margin-bottom:12px"><h2>FD / Savings Account</h2>
+<form id="ff"><select id="fdir"><option value="deposit">Deposit</option><option value="withdraw">Withdraw → Spendable</option></select>
+<select id="fsrc"><option value="savings">From Savings</option><option value="spendable">From Spendable</option></select>
+<input id="famt" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required><input id="frem" placeholder="Label / remark"><button>Go</button></form></div>
 <div class="card" style="margin-bottom:12px"><h2>Settings</h2>
 <form id="sf"><input id="target" type="number" step="1" min="0" placeholder="Savings target T">
 <input id="base" type="number" step="1" min="0" placeholder="Daily limit">
 <label style="align-self:center"><input id="lock" type="checkbox" style="min-width:0"> Block expenses until eligible</label>
 <button>Save</button></form></div>
-<div class="card"><h2>History (last 40 days)</h2><div class="wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Type</th><th>₹</th><th>Category</th><th>Remarks</th></tr></thead><tbody id="rows"></tbody></table></div></div>
+<div class="card"><h2>History (last 60 days)</h2><div class="wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Type</th><th>₹</th><th>Category</th><th>Remarks</th></tr></thead><tbody id="rows"></tbody></table></div></div>
 <script>
 const $=id=>document.getElementById(id),fmt=n=>(n<0?'-':'')+'₹'+Math.abs(n).toFixed(2);
 async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b&&JSON.stringify(b)});const j=await r.json();if(!r.ok)throw new Error(j.detail||'Error');return j}
 let first=true;
 function render(d){
- const pct=Math.min(100,d.savings_needed?d.savings/d.savings_needed*100:100);
+ const pct=Math.min(100,d.savings_needed?d.savings_total/d.savings_needed*100:100);
  $('cards').innerHTML=`
  <div class="card"><small>Spendable Balance</small><b>${fmt(d.spendable)}</b></div>
- <div class="card"><small>Savings Balance</small><b>${fmt(d.savings)}</b><small>Need ${fmt(d.savings_needed)} (1.5×T)</small>
+ <div class="card"><small>Savings Balance</small><b>${fmt(d.savings)}</b><small>Savings+FD ${fmt(d.savings_total)} / need ${fmt(d.savings_needed)} (1.5×T)</small>
   <div class="bar"><i style="width:${pct}%"></i></div>
   <small class="${d.eligible?'ok':'neg'}">${d.eligible?'✅ Expenses Eligible / Unlocked':'🔒 Locked'}</small></div>
+ <div class="card"><small>FD / Savings Account</small><b>${fmt(d.fd)}</b></div>
  <div class="card"><small>Total Inflow</small><b>${fmt(d.total_in)}</b></div>
  <div class="card"><small>Total Outflow</small><b>${fmt(d.total_out)}</b></div>
  <div class="card"><small>Today's Remaining Limit</small><b class="${d.remaining<0?'neg':''}">${fmt(d.remaining)}</b>
@@ -46,11 +51,12 @@ function render(d){
   ${d.overspent?`<div class="warn">⚠️ Over limit${d.uncovered>0?` — ${fmt(d.uncovered)} carries to tomorrow`:' — covered by buffer'}</div>`:''}</div>
  <div class="card"><small>Weekly Buffer Pool</small><b>${fmt(d.buffer)}</b></div>`;
  const tb=$('rows');tb.replaceChildren();
- d.tx.forEach(t=>{const tr=tb.insertRow();[t.date,t.time,t.type,(t.type=='inflow'?'+':'-')+t.amount.toFixed(2),t.category,t.remarks].forEach(v=>tr.insertCell().textContent=v)});
+ d.tx.forEach(t=>{const tr=tb.insertRow();[t.date,t.time,t.type,(t.type=='inflow'?'+':t.type=='expense'?'-':'↔')+t.amount.toFixed(2),t.category,t.remarks].forEach(v=>tr.insertCell().textContent=v)});
  if(first){$('target').value=d.target;$('base').value=d.base_limit;$('lock').checked=d.enforce_lock;first=false}
 }
 const run=async fn=>{try{$('err').textContent='';render(await fn())}catch(e){$('err').textContent=e.message}};
 $('f').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('tx','POST',{type:$('type').value,amount:+$('amount').value,category:$('category').value,remarks:$('remarks').value});$('f').reset();return d})};
+$('ff').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('fd','POST',{direction:$('fdir').value,source:$('fsrc').value,amount:+$('famt').value,remarks:$('frem').value});$('ff').reset();return d})};
 $('sf').onsubmit=e=>{e.preventDefault();run(()=>api('settings','POST',{target:+$('target').value,base_limit:+$('base').value,enforce_lock:$('lock').checked}))};
 run(()=>api('state'));setInterval(()=>api('state').then(render).catch(()=>{}),60000);
 </script></body></html>
