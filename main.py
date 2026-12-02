@@ -6,7 +6,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import (create_engine, MetaData, Table, Column, Integer, String,
-                        Float, DateTime, select, insert, delete, func)
+                        Float, DateTime, select, insert, delete, func, text)
 
 IST = ZoneInfo(os.getenv("TZ_NAME", "Asia/Kolkata"))
 URL = os.getenv("DATABASE_URL", "sqlite:///data.db").replace("postgres://", "postgresql://", 1)
@@ -16,14 +16,16 @@ md = MetaData()
 tx = Table("tx", md,
     Column("id", Integer, primary_key=True), Column("ts", DateTime),
     Column("date", String(10), index=True), Column("time", String(8)),
-    Column("type", String(8)), Column("amount", Float),
+    Column("type", String(20)), Column("amount", Float),
     Column("category", String(60)), Column("remarks", String(200)),
     Column("eligible", Integer))
 kv = Table("kv", md, Column("k", String(30), primary_key=True), Column("v", String(30)))
 md.create_all(eng)
+if eng.dialect.name == "postgresql":  # widen old VARCHAR(8) type column (idempotent)
+    with eng.begin() as _c: _c.execute(text("ALTER TABLE tx ALTER COLUMN type TYPE VARCHAR(20)"))
 
 DEF = dict(target=100, base_limit=30, buffer_start=20, buffer_cap=40, enforce_lock=0,
-           spendable=0, savings=0, total_in=0, total_out=0, buffer=20, carry=0)
+           spendable=0, savings=0, fd=0, total_in=0, total_out=0, buffer=20, carry=0)
 DATES = ("last_day", "week_start")
 
 def today(): return datetime.now(IST).date()
@@ -60,7 +62,7 @@ def sync(c):
                 s["buffer"] -= cov; s["carry"] = -diff - cov
         d += timedelta(1)
     s["last_day"], s["week_start"] = t.isoformat(), ws.isoformat()
-    c.execute(delete(tx).where(tx.c.date < (t - timedelta(40)).isoformat()))
+    c.execute(delete(tx).where(tx.c.date < (t - timedelta(60)).isoformat()))
     save(c, s); return s
 
 def dash(c, s):
@@ -72,7 +74,7 @@ def dash(c, s):
         spendable=r(s["spendable"]), savings=r(s["savings"]), total_in=r(s["total_in"]),
         total_out=r(s["total_out"]), daily_limit=r(eff), spent_today=r(sp), remaining=r(rem),
         overspent=over > 0, buffer=r(s["buffer"] - cov), uncovered=r(over - cov),
-        target=s["target"], savings_needed=r(need), eligible=s["savings"] >= need,
+        target=s["target"], savings_needed=r(need), eligible=s["savings"] + s["fd"] >= need, fd=r(s["fd"]), savings_total=r(s["savings"] + s["fd"]),
         base_limit=s["base_limit"], enforce_lock=bool(s["enforce_lock"]),
         tx=[{k: r_[k] for k in ("id", "date", "time", "type", "amount", "category", "remarks", "eligible")} for r_ in rows])
 
@@ -101,7 +103,7 @@ def state():
 def add(t: Tx):
     if t.amount <= 0: raise HTTPException(400, "Amount must be > 0")
     with lock, eng.begin() as c:
-        s = sync(c); now = datetime.now(IST); elig = int(s["savings"] >= 1.5 * s["target"])
+        s = sync(c); now = datetime.now(IST); elig = int(s["savings"] + s["fd"] >= 1.5 * s["target"])
         if t.type == "inflow":
             sv = t.amount / 2 if t.amount > 80 else 0
             s["savings"] += sv; s["spendable"] += t.amount - sv; s["total_in"] += t.amount
@@ -112,6 +114,30 @@ def add(t: Tx):
         c.execute(insert(tx).values(ts=now.replace(tzinfo=None), date=now.date().isoformat(),
             time=now.strftime("%H:%M:%S"), type=t.type, amount=t.amount,
             category=t.category[:60], remarks=t.remarks[:200], eligible=elig))
+        save(c, s); return dash(c, s)
+
+class Fd(BaseModel):
+    direction: Literal["deposit", "withdraw"]
+    amount: float
+    source: Literal["savings", "spendable"] = "savings"
+    remarks: str = ""
+
+@app.post("/api/fd")
+def fd(p: Fd):
+    """Internal transfer: no daily-limit impact, no >80 split, no change to totals."""
+    if p.amount <= 0: raise HTTPException(400, "Amount must be > 0")
+    with lock, eng.begin() as c:
+        s = sync(c); now = datetime.now(IST)
+        if p.direction == "deposit":
+            if p.amount > s[p.source]: raise HTTPException(400, f"Insufficient {p.source} balance")
+            s[p.source] -= p.amount; s["fd"] += p.amount
+        else:
+            if p.amount > s["fd"]: raise HTTPException(400, "Insufficient FD balance")
+            s["fd"] -= p.amount; s["spendable"] += p.amount
+        c.execute(insert(tx).values(ts=now.replace(tzinfo=None), date=now.date().isoformat(),
+            time=now.strftime("%H:%M:%S"), type=p.direction + "_fd", amount=p.amount,
+            category="FD transfer", remarks=p.remarks[:200],
+            eligible=int(s["savings"] + s["fd"] >= 1.5 * s["target"])))
         save(c, s); return dash(c, s)
 
 @app.post("/api/settings")
