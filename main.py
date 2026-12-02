@@ -10,7 +10,6 @@ from sqlalchemy import (create_engine, MetaData, Table, Column, Integer, String,
 
 IST = ZoneInfo(os.getenv("TZ_NAME", "Asia/Kolkata"))
 URL = os.getenv("DATABASE_URL", "sqlite:///data.db").replace("postgres://", "postgresql://", 1)
-if URL.startswith("postgresql://):URL = URL.replace("postgresql://","postgresql+psycopg://",1)
 eng = create_engine(URL, pool_pre_ping=True)
 lock = threading.Lock()
 md = MetaData()
