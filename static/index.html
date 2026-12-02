@@ -1,0 +1,56 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Pocket Tracker</title>
+<style>
+:root{--bg:#f6f7f9;--c:#fff;--t:#1a1d21;--m:#6b7280;--b:#e5e7eb;--g:#16a34a;--r:#dc2626;--a:#2563eb}
+@media(prefers-color-scheme:dark){:root{--bg:#111418;--c:#1c2128;--t:#e6e8eb;--m:#9aa3ad;--b:#2d333b}}
+*{box-sizing:border-box}body{margin:0;padding:12px;background:var(--bg);color:var(--t);font:15px system-ui,sans-serif;max-width:900px;margin:auto}
+h1{font-size:20px}h2{font-size:15px;margin:0 0 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}
+.card{background:var(--c);border:1px solid var(--b);border-radius:10px;padding:12px}
+.card small{color:var(--m);display:block}.card b{font-size:20px}
+.neg{color:var(--r)}.ok{color:var(--g)}.warn{background:#fee2e2;color:#991b1b;border-radius:6px;padding:4px 8px;margin-top:6px;font-size:13px}
+.bar{height:6px;background:var(--b);border-radius:3px;margin-top:6px}.bar i{display:block;height:100%;background:var(--a);border-radius:3px}
+form{display:flex;flex-wrap:wrap;gap:8px}input,select,button{padding:9px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t);font:inherit}
+input{flex:1;min-width:110px}button{background:var(--a);color:#fff;border:0;cursor:pointer}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px;border-bottom:1px solid var(--b);text-align:left}
+.wrap{overflow-x:auto}#err{color:var(--r);min-height:18px}
+</style></head><body>
+<h1>💰 Pocket Money Tracker</h1>
+<div class="grid" id="cards"></div>
+<div class="card" style="margin-bottom:12px"><h2>Add transaction</h2>
+<form id="f"><select id="type"><option value="expense">Expense</option><option value="inflow">Inflow</option></select>
+<input id="amount" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required>
+<input id="category" placeholder="Category / note"><input id="remarks" placeholder="Remarks">
+<button>Add</button></form><div id="err"></div></div>
+<div class="card" style="margin-bottom:12px"><h2>Settings</h2>
+<form id="sf"><input id="target" type="number" step="1" min="0" placeholder="Savings target T">
+<input id="base" type="number" step="1" min="0" placeholder="Daily limit">
+<label style="align-self:center"><input id="lock" type="checkbox" style="min-width:0"> Block expenses until eligible</label>
+<button>Save</button></form></div>
+<div class="card"><h2>History (last 40 days)</h2><div class="wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Type</th><th>₹</th><th>Category</th><th>Remarks</th></tr></thead><tbody id="rows"></tbody></table></div></div>
+<script>
+const $=id=>document.getElementById(id),fmt=n=>(n<0?'-':'')+'₹'+Math.abs(n).toFixed(2);
+async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b&&JSON.stringify(b)});const j=await r.json();if(!r.ok)throw new Error(j.detail||'Error');return j}
+let first=true;
+function render(d){
+ const pct=Math.min(100,d.savings_needed?d.savings/d.savings_needed*100:100);
+ $('cards').innerHTML=`
+ <div class="card"><small>Spendable Balance</small><b>${fmt(d.spendable)}</b></div>
+ <div class="card"><small>Savings Balance</small><b>${fmt(d.savings)}</b><small>Need ${fmt(d.savings_needed)} (1.5×T)</small>
+  <div class="bar"><i style="width:${pct}%"></i></div>
+  <small class="${d.eligible?'ok':'neg'}">${d.eligible?'✅ Expenses Eligible / Unlocked':'🔒 Locked'}</small></div>
+ <div class="card"><small>Total Inflow</small><b>${fmt(d.total_in)}</b></div>
+ <div class="card"><small>Total Outflow</small><b>${fmt(d.total_out)}</b></div>
+ <div class="card"><small>Today's Remaining Limit</small><b class="${d.remaining<0?'neg':''}">${fmt(d.remaining)}</b>
+  <small>Spent ${fmt(d.spent_today)} / limit ${fmt(d.daily_limit)}</small>
+  ${d.overspent?`<div class="warn">⚠️ Over limit${d.uncovered>0?` — ${fmt(d.uncovered)} carries to tomorrow`:' — covered by buffer'}</div>`:''}</div>
+ <div class="card"><small>Weekly Buffer Pool</small><b>${fmt(d.buffer)}</b></div>`;
+ const tb=$('rows');tb.replaceChildren();
+ d.tx.forEach(t=>{const tr=tb.insertRow();[t.date,t.time,t.type,(t.type=='inflow'?'+':'-')+t.amount.toFixed(2),t.category,t.remarks].forEach(v=>tr.insertCell().textContent=v)});
+ if(first){$('target').value=d.target;$('base').value=d.base_limit;$('lock').checked=d.enforce_lock;first=false}
+}
+const run=async fn=>{try{$('err').textContent='';render(await fn())}catch(e){$('err').textContent=e.message}};
+$('f').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('tx','POST',{type:$('type').value,amount:+$('amount').value,category:$('category').value,remarks:$('remarks').value});$('f').reset();return d})};
+$('sf').onsubmit=e=>{e.preventDefault();run(()=>api('settings','POST',{target:+$('target').value,base_limit:+$('base').value,enforce_lock:$('lock').checked}))};
+run(()=>api('state'));setInterval(()=>api('state').then(render).catch(()=>{}),60000);
+</script></body></html>
