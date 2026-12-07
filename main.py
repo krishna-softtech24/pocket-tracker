@@ -6,12 +6,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import (create_engine, MetaData, Table, Column, Integer, String,
-                        Float, DateTime, select, insert, delete, func, text)
+                        Float, DateTime, select, insert, delete, func, text, update)
 
 IST = ZoneInfo(os.getenv("TZ_NAME", "Asia/Kolkata"))
 URL = os.getenv("DATABASE_URL", "sqlite:///data.db").replace("postgres://", "postgresql://", 1)
 eng = create_engine(URL, pool_pre_ping=True)
 lock = threading.Lock()
+ALL_SAVINGS = os.getenv("INFLOW_ALL_TO_SAVINGS", "1") == "1"  # 1: all inflow -> Savings; 0: old >80 50% split
 md = MetaData()
 tx = Table("tx", md,
     Column("id", Integer, primary_key=True), Column("ts", DateTime),
@@ -20,12 +21,14 @@ tx = Table("tx", md,
     Column("category", String(60)), Column("remarks", String(200)),
     Column("eligible", Integer))
 kv = Table("kv", md, Column("k", String(30), primary_key=True), Column("v", String(30)))
+mon = Table("mon", md, Column("month", String(7), primary_key=True),
+    Column("inflow", Float), Column("expense", Float), Column("locked", Float))
 md.create_all(eng)
 if eng.dialect.name == "postgresql":  # widen old VARCHAR(8) type column (idempotent)
     with eng.begin() as _c: _c.execute(text("ALTER TABLE tx ALTER COLUMN type TYPE VARCHAR(20)"))
 
 DEF = dict(target=100, base_limit=30, buffer_start=20, buffer_cap=40, enforce_lock=0,
-           spendable=0, savings=0, fd=0, total_in=0, total_out=0, buffer=20, carry=0)
+           spendable=0, savings=0, fd=0, locked_out=0, total_in=0, total_out=0, buffer=20, carry=0)
 DATES = ("last_day", "week_start")
 
 def today(): return datetime.now(IST).date()
@@ -65,6 +68,21 @@ def sync(c):
     c.execute(delete(tx).where(tx.c.date < (t - timedelta(60)).isoformat()))
     save(c, s); return s
 
+COLS = dict(inflow="inflow", expense="expense", locked_expense="locked")
+
+def bump(c, month, col, amt):
+    """Calendar-month totals live in their own table, so the 60-day purge never changes them."""
+    row = c.execute(select(mon).where(mon.c.month == month)).mappings().first()
+    if row: c.execute(update(mon).where(mon.c.month == month).values({col: (row[col] or 0) + amt}))
+    else:
+        v = dict(month=month, inflow=0, expense=0, locked=0); v[col] = amt
+        c.execute(insert(mon).values(**v))
+
+def backfill(c):  # one-time: fill monthly totals from history still stored
+    if c.execute(select(func.count()).select_from(mon)).scalar(): return
+    for x in c.execute(select(tx.c.date, tx.c.type, tx.c.amount)):
+        if x.type in COLS: bump(c, x.date[:7], COLS[x.type], x.amount)
+
 def dash(c, s):
     sp = spent(c, today()); eff = s["base_limit"] - s["carry"]; rem = eff - sp
     over = max(0, -rem); cov = min(s["buffer"], over); need = 1.5 * s["target"]
@@ -74,12 +92,14 @@ def dash(c, s):
         spendable=r(s["spendable"]), savings=r(s["savings"]), total_in=r(s["total_in"]),
         total_out=r(s["total_out"]), daily_limit=r(eff), spent_today=r(sp), remaining=r(rem),
         overspent=over > 0, buffer=r(s["buffer"] - cov), uncovered=r(over - cov),
-        target=s["target"], savings_needed=r(need), eligible=s["savings"] + s["fd"] >= need, fd=r(s["fd"]), savings_total=r(s["savings"] + s["fd"]),
+        target=s["target"], savings_needed=r(need), eligible=s["savings"] + s["fd"] >= need, fd=r(s["fd"]), locked_out=r(s["locked_out"]), savings_total=r(s["savings"] + s["fd"]),
         base_limit=s["base_limit"], enforce_lock=bool(s["enforce_lock"]),
+        months=[{"month": x["month"], "inflow": r(x["inflow"] or 0), "expense": r(x["expense"] or 0), "locked": r(x["locked"] or 0)}
+                for x in c.execute(select(mon).order_by(mon.c.month.desc())).mappings().all()],
         tx=[{k: r_[k] for k in ("id", "date", "time", "type", "amount", "category", "remarks", "eligible")} for r_ in rows])
 
 class Tx(BaseModel):
-    type: Literal["inflow", "expense"]
+    type: Literal["inflow", "expense", "locked_expense"]
     amount: float
     category: str = ""
     remarks: str = ""
@@ -93,7 +113,7 @@ app = FastAPI()
 
 @app.on_event("startup")
 def boot():
-    with lock, eng.begin() as c: sync(c)
+    with lock, eng.begin() as c: backfill(c); sync(c)
 
 @app.get("/api/state")
 def state():
@@ -105,8 +125,11 @@ def add(t: Tx):
     with lock, eng.begin() as c:
         s = sync(c); now = datetime.now(IST); elig = int(s["savings"] + s["fd"] >= 1.5 * s["target"])
         if t.type == "inflow":
-            sv = t.amount / 2 if t.amount > 80 else 0
+            sv = t.amount if ALL_SAVINGS else (t.amount / 2 if t.amount > 80 else 0)
             s["savings"] += sv; s["spendable"] += t.amount - sv; s["total_in"] += t.amount
+        elif t.type == "locked_expense":  # big/long-term spend: not in daily/weekly/Total Outflow
+            if t.amount > s["fd"]: raise HTTPException(400, "Insufficient Locked Savings")
+            s["fd"] -= t.amount; s["locked_out"] += t.amount
         else:
             if s["enforce_lock"] and not elig: raise HTTPException(403, "Expenses locked: savings below 1.5 x target")
             if t.amount > s["spendable"]: raise HTTPException(400, "Insufficient spendable balance")
@@ -114,29 +137,31 @@ def add(t: Tx):
         c.execute(insert(tx).values(ts=now.replace(tzinfo=None), date=now.date().isoformat(),
             time=now.strftime("%H:%M:%S"), type=t.type, amount=t.amount,
             category=t.category[:60], remarks=t.remarks[:200], eligible=elig))
+        bump(c, now.strftime("%Y-%m"), COLS[t.type], t.amount)
         save(c, s); return dash(c, s)
 
-class Fd(BaseModel):
-    direction: Literal["deposit", "withdraw"]
+POTS = Literal["savings", "fd", "spendable", "buffer"]
+NAMES = dict(savings="Savings", fd="Locked Savings", spendable="Expenses", buffer="Weekly Buffer")
+
+class Mv(BaseModel):
+    src: POTS
+    dst: POTS
     amount: float
-    source: Literal["savings", "spendable"] = "savings"
     remarks: str = ""
 
-@app.post("/api/fd")
-def fd(p: Fd):
-    """Internal transfer: no daily-limit impact, no >80 split, no change to totals."""
+@app.post("/api/move")
+def move(p: Mv):
+    """Internal transfer (Savings is the hub): not an expense, no split, no total change."""
     if p.amount <= 0: raise HTTPException(400, "Amount must be > 0")
+    if p.src == p.dst or "savings" not in (p.src, p.dst): raise HTTPException(400, "One side must be Savings")
     with lock, eng.begin() as c:
         s = sync(c); now = datetime.now(IST)
-        if p.direction == "deposit":
-            if p.amount > s[p.source]: raise HTTPException(400, f"Insufficient {p.source} balance")
-            s[p.source] -= p.amount; s["fd"] += p.amount
-        else:
-            if p.amount > s["fd"]: raise HTTPException(400, "Insufficient FD balance")
-            s["fd"] -= p.amount; s["spendable"] += p.amount
+        have = dash(c, s)["buffer"] if p.src == "buffer" else s[p.src]
+        if p.amount > have + 1e-9: raise HTTPException(400, f"Insufficient {NAMES[p.src]}")
+        s[p.src] -= p.amount; s[p.dst] += p.amount
         c.execute(insert(tx).values(ts=now.replace(tzinfo=None), date=now.date().isoformat(),
-            time=now.strftime("%H:%M:%S"), type=p.direction + "_fd", amount=p.amount,
-            category="FD transfer", remarks=p.remarks[:200],
+            time=now.strftime("%H:%M:%S"), type="transfer", amount=p.amount,
+            category=f"{NAMES[p.src]} -> {NAMES[p.dst]}", remarks=p.remarks[:200],
             eligible=int(s["savings"] + s["fd"] >= 1.5 * s["target"])))
         save(c, s); return dash(c, s)
 
