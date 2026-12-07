@@ -18,19 +18,19 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px;borde
 <h1>💰 Pocket Money Tracker</h1>
 <div class="grid" id="cards"></div>
 <div class="card" style="margin-bottom:12px"><h2>Add transaction</h2>
-<form id="f"><select id="type"><option value="expense">Expense</option><option value="inflow">Inflow</option></select>
+<form id="f"><select id="type"><option value="expense">Expense</option><option value="inflow">Inflow</option><option value="locked_expense">Expense from Locked Savings</option></select>
 <input id="amount" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required>
 <input id="category" placeholder="Category / note"><input id="remarks" placeholder="Remarks">
 <button>Add</button></form><div id="err"></div></div>
-<div class="card" style="margin-bottom:12px"><h2>FD / Savings Account</h2>
-<form id="ff"><select id="fdir"><option value="deposit">Deposit</option><option value="withdraw">Withdraw → Spendable</option></select>
-<select id="fsrc"><option value="savings">From Savings</option><option value="spendable">From Spendable</option></select>
-<input id="famt" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required><input id="frem" placeholder="Label / remark"><button>Go</button></form></div>
+<div class="card" style="margin-bottom:12px"><h2>Move money (Savings is the hub)</h2>
+<form id="ff"><select id="msrc"><option value="savings">Savings</option><option value="fd">Locked Savings</option><option value="spendable">Expenses</option><option value="buffer">Weekly Buffer</option></select><select id="mdst"><option value="savings">Savings</option><option value="fd" selected>Locked Savings</option><option value="spendable">Expenses</option><option value="buffer">Weekly Buffer</option></select>
+<input id="famt" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required><input id="frem" placeholder="Label / remark"><button>Move</button></form></div>
 <div class="card" style="margin-bottom:12px"><h2>Settings</h2>
 <form id="sf"><input id="target" type="number" step="1" min="0" placeholder="Savings target T">
 <input id="base" type="number" step="1" min="0" placeholder="Daily limit">
 <label style="align-self:center"><input id="lock" type="checkbox" style="min-width:0"> Block expenses until eligible</label>
 <button>Save</button></form></div>
+<div class="card" style="margin-bottom:12px"><h2>Monthly totals (calendar month)</h2><div class="wrap"><table><thead><tr><th>Month</th><th>Inflow</th><th>Expenses</th><th>Locked exp.</th></tr></thead><tbody id="mrows"></tbody></table></div></div>
 <div class="card"><h2>History (last 60 days)</h2><div class="wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Type</th><th>₹</th><th>Category</th><th>Remarks</th></tr></thead><tbody id="rows"></tbody></table></div></div>
 <script>
 const $=id=>document.getElementById(id),fmt=n=>(n<0?'-':'')+'₹'+Math.abs(n).toFixed(2);
@@ -40,10 +40,10 @@ function render(d){
  const pct=Math.min(100,d.savings_needed?d.savings_total/d.savings_needed*100:100);
  $('cards').innerHTML=`
  <div class="card"><small>Spendable Balance</small><b>${fmt(d.spendable)}</b></div>
- <div class="card"><small>Savings Balance</small><b>${fmt(d.savings)}</b><small>Savings+FD ${fmt(d.savings_total)} / need ${fmt(d.savings_needed)} (1.5×T)</small>
+ <div class="card"><small>Savings Balance</small><b>${fmt(d.savings)}</b><small>Savings+Locked ${fmt(d.savings_total)} / need ${fmt(d.savings_needed)} (1.5×T)</small>
   <div class="bar"><i style="width:${pct}%"></i></div>
   <small class="${d.eligible?'ok':'neg'}">${d.eligible?'✅ Expenses Eligible / Unlocked':'🔒 Locked'}</small></div>
- <div class="card"><small>FD / Savings Account</small><b>${fmt(d.fd)}</b></div>
+ <div class="card"><small>Locked Savings</small><b>${fmt(d.fd)}</b><small>Spent from here ${fmt(d.locked_out)}</small></div>
  <div class="card"><small>Total Inflow</small><b>${fmt(d.total_in)}</b></div>
  <div class="card"><small>Total Outflow</small><b>${fmt(d.total_out)}</b></div>
  <div class="card"><small>Today's Remaining Limit</small><b class="${d.remaining<0?'neg':''}">${fmt(d.remaining)}</b>
@@ -51,12 +51,14 @@ function render(d){
   ${d.overspent?`<div class="warn">⚠️ Over limit${d.uncovered>0?` — ${fmt(d.uncovered)} carries to tomorrow`:' — covered by buffer'}</div>`:''}</div>
  <div class="card"><small>Weekly Buffer Pool</small><b>${fmt(d.buffer)}</b></div>`;
  const tb=$('rows');tb.replaceChildren();
- d.tx.forEach(t=>{const tr=tb.insertRow();[t.date,t.time,t.type,(t.type=='inflow'?'+':t.type=='expense'?'-':'↔')+t.amount.toFixed(2),t.category,t.remarks].forEach(v=>tr.insertCell().textContent=v)});
+ d.tx.forEach(t=>{const tr=tb.insertRow();[t.date,t.time,t.type,(t.type=='inflow'?'+':/expense/.test(t.type)?'-':'↔')+t.amount.toFixed(2),t.category,t.remarks].forEach(v=>tr.insertCell().textContent=v)});
+ const mb=$('mrows');mb.replaceChildren();
+ d.months.forEach(x=>{const tr=mb.insertRow();[new Date(x.month+'-01').toLocaleDateString('en-IN',{month:'short',year:'numeric'}),fmt(x.inflow),fmt(x.expense),fmt(x.locked)].forEach(v=>tr.insertCell().textContent=v)});
  if(first){$('target').value=d.target;$('base').value=d.base_limit;$('lock').checked=d.enforce_lock;first=false}
 }
 const run=async fn=>{try{$('err').textContent='';render(await fn())}catch(e){$('err').textContent=e.message}};
 $('f').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('tx','POST',{type:$('type').value,amount:+$('amount').value,category:$('category').value,remarks:$('remarks').value});$('f').reset();return d})};
-$('ff').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('fd','POST',{direction:$('fdir').value,source:$('fsrc').value,amount:+$('famt').value,remarks:$('frem').value});$('ff').reset();return d})};
+$('ff').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('move','POST',{src:$('msrc').value,dst:$('mdst').value,amount:+$('famt').value,remarks:$('frem').value});$('ff').reset();return d})};
 $('sf').onsubmit=e=>{e.preventDefault();run(()=>api('settings','POST',{target:+$('target').value,base_limit:+$('base').value,enforce_lock:$('lock').checked}))};
 run(()=>api('state'));setInterval(()=>api('state').then(render).catch(()=>{}),60000);
 </script></body></html>
