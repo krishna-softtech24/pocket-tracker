@@ -115,7 +115,8 @@ def dash(c, s):
         tx=[{k: r_[k] for k in ("id", "date", "time", "type", "amount", "category", "remarks", "eligible")} for r_ in rows])
 
 class Tx(BaseModel):
-    type: Literal["inflow", "expense", "locked_expense"]
+    type: Literal["inflow", "expense", "locked_expense", "opening"]
+    pot: Literal["savings", "spendable", "fd"] = "savings"  # used only by opening
     amount: float
     category: str = ""
     remarks: str = ""
@@ -193,6 +194,8 @@ def add(t: Tx):
         if t.type == "inflow":
             sv = t.amount if ALL_SAVINGS else (t.amount / 2 if t.amount > 80 else 0)
             s["savings"] += sv; s["spendable"] += t.amount - sv; s["total_in"] += t.amount
+        elif t.type == "opening":  # starting balance: not inflow, not in totals/7-day/monthly figures
+            s[t.pot] += t.amount
         elif t.type == "locked_expense":  # big/long-term spend: not in daily/weekly/Total Outflow
             if t.amount > s["fd"]: raise HTTPException(400, "Insufficient Locked Savings")
             s["fd"] -= t.amount; s["locked_out"] += t.amount
@@ -200,10 +203,14 @@ def add(t: Tx):
             if s["enforce_lock"] and not elig: raise HTTPException(403, "Expenses locked: savings below 1.5 x target")
             if t.amount > s["spendable"]: raise HTTPException(400, "Insufficient spendable balance")
             s["spendable"] -= t.amount; s["total_out"] += t.amount
-        c.execute(insert(tx).values(ts=now.replace(tzinfo=None), date=now.date().isoformat(),
-            time=now.strftime("%H:%M:%S"), type=t.type, amount=t.amount,
-            category=t.category[:60], remarks=t.remarks[:200], eligible=elig))
-        bump(c, now.strftime("%Y-%m"), COLS[t.type], t.amount)
+        ts, dt, tm = now.replace(tzinfo=None), now.date().isoformat(), now.strftime("%H:%M:%S")
+        cat = t.category[:60]
+        if t.type == "opening":  # place the starting balance at the very beginning of history
+            dt = c.execute(select(func.min(tx.c.date))).scalar() or dt
+            ts, tm, cat = datetime.fromisoformat(dt), "00:00:00", "Opening: " + t.pot
+        c.execute(insert(tx).values(ts=ts, date=dt, time=tm, type=t.type, amount=t.amount,
+            category=cat, remarks=t.remarks[:200], eligible=elig))
+        if t.type in COLS: bump(c, now.strftime("%Y-%m"), COLS[t.type], t.amount)
         topup(c, s)
         save(c, s); return dash(c, s)
 
@@ -230,6 +237,46 @@ def move(p: Mv):
             time=now.strftime("%H:%M:%S"), type="transfer", amount=p.amount,
             category=f"{NAMES[p.src]} -> {NAMES[p.dst]}", remarks=p.remarks[:200],
             eligible=int(s["savings"] + s["fd"] >= 1.5 * s["target"])))
+        save(c, s); return dash(c, s)
+
+@app.delete("/api/tx/{tid}")
+def delete_tx(tid: int):
+    """Delete one entry and undo its effect on balances/totals (buffer settlement of past days is not recomputed)."""
+    with lock, eng.begin() as c:
+        s = sync(c)
+        x = c.execute(select(tx).where(tx.c.id == tid)).mappings().first()
+        if not x: raise HTTPException(404, "Entry not found")
+        a, ty = x["amount"], x["type"]
+        if ty == "inflow":
+            sv = a if ALL_SAVINGS else (a / 2 if a > 80 else 0)
+            s["savings"] -= sv; s["spendable"] -= a - sv; s["total_in"] -= a
+        elif ty == "expense": s["spendable"] += a; s["total_out"] -= a
+        elif ty == "locked_expense": s["fd"] += a; s["locked_out"] -= a
+        elif ty == "opening":
+            pot = (x["category"] or "").replace("Opening: ", "")
+            s[pot if pot in ("savings", "spendable", "fd") else "savings"] -= a
+        elif ty == "transfer":
+            names = {v: k for k, v in NAMES.items()}
+            src, _, dst = (x["category"] or "").partition(" -> ")
+            if src not in names or dst not in names: raise HTTPException(400, "Cannot undo this transfer")
+            s[names[dst]] -= a; s[names[src]] += a
+        else: raise HTTPException(400, "Old entry type: correct it with Move money instead")
+        if ty in COLS: bump(c, x["date"][:7], COLS[ty], -a)
+        c.execute(delete(tx).where(tx.c.id == tid))
+        topup(c, s); save(c, s); return dash(c, s)
+
+class Reset(BaseModel):
+    confirm: str
+
+@app.post("/api/reset")
+def reset(p: Reset):
+    """Wipe history + balances, start fresh today (keeps Target and lock setting)."""
+    if p.confirm != "RESET": raise HTTPException(400, "Type RESET to confirm")
+    with lock, eng.begin() as c:
+        old = load(c)
+        c.execute(delete(tx)); c.execute(delete(mon)); c.execute(delete(kv))
+        s = dict(DEF); s["target"], s["enforce_lock"], s["topup_armed"] = old["target"], old["enforce_lock"], 0
+        s["last_day"] = s["week_start"] = today().isoformat()
         save(c, s); return dash(c, s)
 
 @app.post("/api/settings")
