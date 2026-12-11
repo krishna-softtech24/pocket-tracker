@@ -34,6 +34,7 @@ footer{margin:12px 0;font-size:13px}footer a{color:var(--a)}
 <button>Save</button></form></div>
 <div class="card" style="margin-bottom:12px"><h2>Monthly totals (calendar month)</h2><div class="wrap"><table><thead><tr><th>Month</th><th>Inflow</th><th>Expenses</th><th>Locked exp.</th></tr></thead><tbody id="mrows"></tbody></table></div></div>
 <div class="card"><h2>History (last 60 days)</h2><div class="wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Type</th><th>₹</th><th>Category</th><th>Remarks</th><th></th></tr></thead><tbody id="rows"></tbody></table></div></div>
+<div class="card" style="margin-top:12px"><h2>Reset weekly buffer</h2><small style="color:var(--m)">Buffer back to ₹20, extra goes to Savings, carry-over cleared, week restarts today. History is kept.</small><div style="margin-top:8px"><button id="rb">Reset buffer</button></div></div>
 <div class="card" style="margin-top:12px"><h2>⚠️ Reset everything</h2><small style="color:var(--m)">Deletes all history and balances and starts fresh today (keeps Target and lock setting). Download the CSV first.</small>
 <form id="rf" style="margin-top:8px"><input id="rtxt" placeholder="Type RESET" required><button style="background:var(--r)">Reset all</button></form></div>
 <footer><a href="/api/export.csv">⬇ History CSV</a> · <a href="/api/export.csv?kind=monthly">⬇ Monthly CSV</a> · <a href="#" id="lo">Logout</a></footer>
@@ -70,6 +71,7 @@ const run=async fn=>{try{$('err').textContent='';render(await fn())}catch(e){$('
 $('f').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('tx','POST',{type:$('type').value,pot:$('pot').value,amount:+$('amount').value,category:$('category').value,remarks:$('remarks').value});$('f').reset();$('pot').style.display='none';return d})};
 $('ff').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('move','POST',{src:$('msrc').value,dst:$('mdst').value,amount:+$('famt').value,remarks:$('frem').value});$('ff').reset();return d})};
 $('sf').onsubmit=e=>{e.preventDefault();run(()=>api('settings','POST',{target:+$('target').value,enforce_lock:$('lock').checked}))};
+$('rb').onclick=()=>{if(confirm('Reset weekly buffer?'))run(()=>api('reset_buffer','POST'))};
 $('rf').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('reset','POST',{confirm:$('rtxt').value});$('rtxt').value='';first=true;return d})};
 run(()=>api('state'));setInterval(()=>api('state').then(render).catch(()=>{}),60000);
 </script></body></html>
