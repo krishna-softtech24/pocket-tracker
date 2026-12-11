@@ -60,9 +60,9 @@ def unabsorbed(c, t, in7, ex7):
     return max(0, ex7 - in7 - paid)
 
 def limit_on(c, d, s):
-    """Dynamic daily limit = 7-day inflow / 7 - carry, capped by the 7-day balance left before that day's spending."""
+    """Daily limit = (7-day balance left before that day's spending) / 7 - carry; 0 when balance is negative."""
     i7, e7, sp = win(c, d, "inflow"), win(c, d, "expense"), spent(c, d)
-    return min(i7 / 7 - s["carry"], max(0, i7 - (e7 - sp)))
+    return max(0, i7 - (e7 - sp)) / 7 - s["carry"]
 
 def topup(c, s):
     """Rs20 buffer add-on once per dip: fires when 7-day balance left < 20; re-arms at >= 20 or new week."""
@@ -120,7 +120,7 @@ def dash(c, s):
         total_out=r(s["total_out"]), daily_limit=r(eff), spent_today=r(sp), remaining=r(rem),
         overspent=over > 0, buffer=r(s["buffer"] - cov), uncovered=r(max(0, over - cov)), absorbed=r(min(s["buffer"], un)),
         target=s["target"], savings_needed=r(need), eligible=s["savings"] + s["fd"] >= need, fd=r(s["fd"]), locked_out=r(s["locked_out"]), savings_total=r(s["savings"] + s["fd"]),
-        inflow7=r(in7), left7=r(in7 - ex7 if in7 >= ex7 else -max(0, un - s["buffer"])),  # negative shown only after buffer is used up win_from=(t - timedelta(6)).isoformat(), enforce_lock=bool(s["enforce_lock"]),
+        inflow7=r(in7), left7=r(in7 - ex7 if in7 >= ex7 else -max(0, un - s["buffer"])), win_from=(t - timedelta(6)).isoformat(), enforce_lock=bool(s["enforce_lock"]),
         months=[{"month": x["month"], "inflow": r(x["inflow"] or 0), "expense": r(x["expense"] or 0), "locked": r(x["locked"] or 0)}
                 for x in c.execute(select(mon).order_by(mon.c.month.desc())).mappings().all()],
         tx=[{k: r_[k] for k in ("id", "date", "time", "type", "amount", "category", "remarks", "eligible")} for r_ in rows])
