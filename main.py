@@ -23,6 +23,7 @@ tx = Table("tx", md,
 kv = Table("kv", md, Column("k", String(30), primary_key=True), Column("v", String(30)))
 mon = Table("mon", md, Column("month", String(7), primary_key=True),
     Column("inflow", Float), Column("expense", Float), Column("locked", Float))
+chg = Table("chg", md, Column("date", String(10), primary_key=True), Column("amt", Float))  # overspend charged to buffer per settled day
 md.create_all(eng)
 if eng.dialect.name == "postgresql":  # widen old VARCHAR(8) type column (idempotent)
     with eng.begin() as _c: _c.execute(text("ALTER TABLE tx ALTER COLUMN type TYPE VARCHAR(20)"))
@@ -52,7 +53,16 @@ def win(c, d, typ):
     return c.execute(select(func.coalesce(func.sum(tx.c.amount), 0)).where(
         tx.c.type == typ, tx.c.date >= (d - timedelta(6)).isoformat(), tx.c.date <= d.isoformat())).scalar()
 
-def limit_on(c, d, s): return win(c, d, "inflow") / 7 - s["carry"]  # dynamic daily limit
+def unabsorbed(c, t, in7, ex7):
+    """7-day deficit not yet paid by buffer charges of past days (those are already deducted from the buffer)."""
+    paid = c.execute(select(func.coalesce(func.sum(chg.c.amt), 0)).where(
+        chg.c.date >= (t - timedelta(6)).isoformat(), chg.c.date < t.isoformat())).scalar()
+    return max(0, ex7 - in7 - paid)
+
+def limit_on(c, d, s):
+    """Dynamic daily limit = 7-day inflow / 7 - carry, capped by the 7-day balance left before that day's spending."""
+    i7, e7, sp = win(c, d, "inflow"), win(c, d, "expense"), spent(c, d)
+    return min(i7 / 7 - s["carry"], max(0, i7 - (e7 - sp)))
 
 def topup(c, s):
     """Rs20 buffer add-on once per dip: fires when 7-day balance left < 20; re-arms at >= 20 or new week."""
@@ -77,6 +87,7 @@ def sync(c):
             else:
                 cov = min(s["buffer"], -diff)
                 s["buffer"] -= cov; s["carry"] = -diff - cov
+                c.execute(delete(chg).where(chg.c.date == d.isoformat())); c.execute(insert(chg).values(date=d.isoformat(), amt=cov))
         d += timedelta(1)
     topup(c, s)
     s["last_day"], s["week_start"] = t.isoformat(), ws.isoformat()
@@ -100,16 +111,16 @@ def backfill(c):  # one-time: fill monthly totals from history still stored
 
 def dash(c, s):
     t = today(); in7, ex7 = win(c, t, "inflow"), win(c, t, "expense")
-    sp = spent(c, t); eff = in7 / 7 - s["carry"]; rem = eff - sp
-    over = max(0, -rem); cov = min(s["buffer"], over); need = 1.5 * s["target"]
+    sp = spent(c, t); eff = limit_on(c, t, s); rem = eff - sp
+    over = max(0, -rem); un = unabsorbed(c, t, in7, ex7); cov = min(s["buffer"], max(over, un)); need = 1.5 * s["target"]
     r = lambda x: round(x, 2)
     rows = c.execute(select(tx).order_by(tx.c.ts.desc(), tx.c.id.desc())).mappings().all()
     return dict(
         spendable=r(s["spendable"]), savings=r(s["savings"]), total_in=r(s["total_in"]),
         total_out=r(s["total_out"]), daily_limit=r(eff), spent_today=r(sp), remaining=r(rem),
-        overspent=over > 0, buffer=r(s["buffer"] - cov), uncovered=r(over - cov),
+        overspent=over > 0, buffer=r(s["buffer"] - cov), uncovered=r(max(0, over - cov)), absorbed=r(min(s["buffer"], un)),
         target=s["target"], savings_needed=r(need), eligible=s["savings"] + s["fd"] >= need, fd=r(s["fd"]), locked_out=r(s["locked_out"]), savings_total=r(s["savings"] + s["fd"]),
-        inflow7=r(in7), left7=r(in7 - ex7), win_from=(t - timedelta(6)).isoformat(), enforce_lock=bool(s["enforce_lock"]),
+        inflow7=r(in7), left7=r(in7 - ex7 if in7 >= ex7 else -max(0, un - s["buffer"])),  # negative shown only after buffer is used up win_from=(t - timedelta(6)).isoformat(), enforce_lock=bool(s["enforce_lock"]),
         months=[{"month": x["month"], "inflow": r(x["inflow"] or 0), "expense": r(x["expense"] or 0), "locked": r(x["locked"] or 0)}
                 for x in c.execute(select(mon).order_by(mon.c.month.desc())).mappings().all()],
         tx=[{k: r_[k] for k in ("id", "date", "time", "type", "amount", "category", "remarks", "eligible")} for r_ in rows])
@@ -286,7 +297,7 @@ def reset(p: Reset):
     if p.confirm != "RESET": raise HTTPException(400, "Type RESET to confirm")
     with lock, eng.begin() as c:
         old = load(c)
-        c.execute(delete(tx)); c.execute(delete(mon)); c.execute(delete(kv))
+        c.execute(delete(tx)); c.execute(delete(mon)); c.execute(delete(chg)); c.execute(delete(kv))
         s = dict(DEF); s["target"], s["enforce_lock"], s["topup_armed"] = old["target"], old["enforce_lock"], 0
         s["last_day"] = s["week_start"] = today().isoformat()
         save(c, s); return dash(c, s)
