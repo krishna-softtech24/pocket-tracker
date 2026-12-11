@@ -265,6 +265,18 @@ def delete_tx(tid: int):
         c.execute(delete(tx).where(tx.c.id == tid))
         topup(c, s); save(c, s); return dash(c, s)
 
+@app.post("/api/reset_buffer")
+def reset_buffer():
+    """Buffer back to its starting amount (extra -> Savings), clear carry-over, restart week today. History kept."""
+    with lock, eng.begin() as c:
+        s = sync(c); now = datetime.now(IST); extra = max(0, s["buffer"] - s["buffer_start"])
+        s["buffer"], s["carry"], s["topup_armed"] = s["buffer_start"], 0, 0
+        s["savings"] += extra; s["week_start"] = today().isoformat()
+        if extra: c.execute(insert(tx).values(ts=now.replace(tzinfo=None), date=now.date().isoformat(),
+            time=now.strftime("%H:%M:%S"), type="transfer", amount=extra, category="Weekly Buffer -> Savings",
+            remarks="Buffer reset", eligible=int(s["savings"] + s["fd"] >= 1.5 * s["target"])))
+        save(c, s); return dash(c, s)
+
 class Reset(BaseModel):
     confirm: str
 
