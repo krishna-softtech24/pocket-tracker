@@ -1,9 +1,9 @@
-import os, threading
+import os, threading, hmac, hashlib, time, csv, io
 from datetime import datetime, date, timedelta
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import (create_engine, MetaData, Table, Column, Integer, String,
                         Float, DateTime, select, insert, delete, func, text, update)
@@ -27,8 +27,8 @@ md.create_all(eng)
 if eng.dialect.name == "postgresql":  # widen old VARCHAR(8) type column (idempotent)
     with eng.begin() as _c: _c.execute(text("ALTER TABLE tx ALTER COLUMN type TYPE VARCHAR(20)"))
 
-DEF = dict(target=100, base_limit=30, buffer_start=20, buffer_cap=40, enforce_lock=0,
-           spendable=0, savings=0, fd=0, locked_out=0, total_in=0, total_out=0, buffer=20, carry=0)
+DEF = dict(target=100, buffer_start=20, buffer_cap=40, enforce_lock=0,
+           spendable=0, savings=0, fd=0, locked_out=0, total_in=0, total_out=0, buffer=20, carry=0, topup_armed=1)
 DATES = ("last_day", "week_start")
 
 def today(): return datetime.now(IST).date()
@@ -47,6 +47,20 @@ def spent(c, d):
     return c.execute(select(func.coalesce(func.sum(tx.c.amount), 0)).where(
         tx.c.date == d.isoformat(), tx.c.type == "expense")).scalar()
 
+def win(c, d, typ):
+    """Sum of tx type in the rolling 7 days ending on d (today + 6 earlier days; the 8th day drops out)."""
+    return c.execute(select(func.coalesce(func.sum(tx.c.amount), 0)).where(
+        tx.c.type == typ, tx.c.date >= (d - timedelta(6)).isoformat(), tx.c.date <= d.isoformat())).scalar()
+
+def limit_on(c, d, s): return win(c, d, "inflow") / 7 - s["carry"]  # dynamic daily limit
+
+def topup(c, s):
+    """Rs20 buffer add-on once per dip: fires when 7-day balance left < 20; re-arms at >= 20 or new week."""
+    t = today()
+    if win(c, t, "inflow") - win(c, t, "expense") < 20:
+        if s["topup_armed"]: s["buffer"] += 20; s["topup_armed"] = 0
+    else: s["topup_armed"] = 1
+
 def sync(c):
     """Roll over days/weeks, then auto-purge >40 days. Totals live in kv so purge never changes balances."""
     s, t = load(c), today()
@@ -56,14 +70,15 @@ def sync(c):
         if (d - ws).days >= 7:                       # new week: leftover carries; >cap goes to savings
             nb = s["buffer_start"] + s["buffer"]
             if nb > s["buffer_cap"]: s["savings"] += nb - s["buffer_cap"]; nb = s["buffer_cap"]
-            s["buffer"], ws = nb, ws + timedelta(7)
+            s["buffer"], ws, s["topup_armed"] = nb, ws + timedelta(7), 1
         if d < t:                                    # settle finished day
-            diff = (s["base_limit"] - s["carry"]) - spent(c, d)
+            diff = limit_on(c, d, s) - spent(c, d)
             if diff >= 0: s["buffer"] += diff; s["carry"] = 0
             else:
                 cov = min(s["buffer"], -diff)
                 s["buffer"] -= cov; s["carry"] = -diff - cov
         d += timedelta(1)
+    topup(c, s)
     s["last_day"], s["week_start"] = t.isoformat(), ws.isoformat()
     c.execute(delete(tx).where(tx.c.date < (t - timedelta(60)).isoformat()))
     save(c, s); return s
@@ -84,7 +99,8 @@ def backfill(c):  # one-time: fill monthly totals from history still stored
         if x.type in COLS: bump(c, x.date[:7], COLS[x.type], x.amount)
 
 def dash(c, s):
-    sp = spent(c, today()); eff = s["base_limit"] - s["carry"]; rem = eff - sp
+    t = today(); in7, ex7 = win(c, t, "inflow"), win(c, t, "expense")
+    sp = spent(c, t); eff = in7 / 7 - s["carry"]; rem = eff - sp
     over = max(0, -rem); cov = min(s["buffer"], over); need = 1.5 * s["target"]
     r = lambda x: round(x, 2)
     rows = c.execute(select(tx).order_by(tx.c.ts.desc(), tx.c.id.desc())).mappings().all()
@@ -93,7 +109,7 @@ def dash(c, s):
         total_out=r(s["total_out"]), daily_limit=r(eff), spent_today=r(sp), remaining=r(rem),
         overspent=over > 0, buffer=r(s["buffer"] - cov), uncovered=r(over - cov),
         target=s["target"], savings_needed=r(need), eligible=s["savings"] + s["fd"] >= need, fd=r(s["fd"]), locked_out=r(s["locked_out"]), savings_total=r(s["savings"] + s["fd"]),
-        base_limit=s["base_limit"], enforce_lock=bool(s["enforce_lock"]),
+        inflow7=r(in7), left7=r(in7 - ex7), win_from=(t - timedelta(6)).isoformat(), enforce_lock=bool(s["enforce_lock"]),
         months=[{"month": x["month"], "inflow": r(x["inflow"] or 0), "expense": r(x["expense"] or 0), "locked": r(x["locked"] or 0)}
                 for x in c.execute(select(mon).order_by(mon.c.month.desc())).mappings().all()],
         tx=[{k: r_[k] for k in ("id", "date", "time", "type", "amount", "category", "remarks", "eligible")} for r_ in rows])
@@ -106,10 +122,60 @@ class Tx(BaseModel):
 
 class Settings(BaseModel):
     target: Optional[float] = None
-    base_limit: Optional[float] = None
     enforce_lock: Optional[bool] = None
 
 app = FastAPI()
+
+PIN = os.getenv("APP_PIN", "")  # set in Render env; empty = no login
+def token(): return hmac.new((os.getenv("SECRET_KEY") or "pt").encode(), ("ok" + PIN).encode(), hashlib.sha256).hexdigest()
+fails = {}
+
+@app.middleware("http")
+async def gate(req: Request, call_next):
+    p = req.url.path
+    if PIN and p.startswith("/api/") and p != "/api/login":
+        if not hmac.compare_digest(req.cookies.get("pt", "").encode(), token().encode()):
+            return JSONResponse({"detail": "Login required"}, 401)
+    return await call_next(req)
+
+class Login(BaseModel):
+    pin: str
+
+@app.post("/api/login")
+def login(p: Login, req: Request):
+    ip = (req.headers.get("x-forwarded-for") or req.client.host).split(",")[0].strip()
+    n, t0 = fails.get(ip, (0, time.time()))
+    if time.time() - t0 > 900: n, t0 = 0, time.time()
+    if n >= 5: raise HTTPException(429, "Too many attempts. Try again in 15 minutes")
+    if PIN and not hmac.compare_digest(p.pin.encode(), PIN.encode()):
+        fails[ip] = (n + 1, t0); raise HTTPException(401, "Wrong PIN")
+    fails.pop(ip, None)
+    r = JSONResponse({"ok": True})
+    r.set_cookie("pt", token(), max_age=30 * 86400, httponly=True, samesite="lax",
+                 secure=req.headers.get("x-forwarded-proto") == "https")
+    return r
+
+@app.post("/api/logout")
+def logout():
+    r = JSONResponse({"ok": True}); r.delete_cookie("pt"); return r
+
+def safe(v):  # stop spreadsheet formula injection
+    v = "" if v is None else str(v)
+    return "'" + v if v and v[0] in "=+-@" else v
+
+@app.get("/api/export.csv")
+def export(kind: str = "tx"):
+    out = io.StringIO(); w = csv.writer(out)
+    with eng.begin() as c:
+        if kind == "monthly":
+            w.writerow(["month", "inflow", "expenses", "locked_expenses"])
+            for x in c.execute(select(mon).order_by(mon.c.month)): w.writerow([x.month, x.inflow, x.expense, x.locked])
+        else:
+            w.writerow(["date", "time", "type", "amount", "category", "remarks"])
+            for x in c.execute(select(tx).order_by(tx.c.ts, tx.c.id)):
+                w.writerow([x.date, x.time, x.type, x.amount, safe(x.category), safe(x.remarks)])
+    return Response("\ufeff" + out.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="pocket-{kind}.csv"'})
 
 @app.on_event("startup")
 def boot():
@@ -138,6 +204,7 @@ def add(t: Tx):
             time=now.strftime("%H:%M:%S"), type=t.type, amount=t.amount,
             category=t.category[:60], remarks=t.remarks[:200], eligible=elig))
         bump(c, now.strftime("%Y-%m"), COLS[t.type], t.amount)
+        topup(c, s)
         save(c, s); return dash(c, s)
 
 POTS = Literal["savings", "fd", "spendable", "buffer"]
@@ -170,7 +237,6 @@ def settings(p: Settings):
     with lock, eng.begin() as c:
         s = sync(c)
         if p.target is not None: s["target"] = max(0, p.target)
-        if p.base_limit is not None: s["base_limit"] = max(0, p.base_limit)
         if p.enforce_lock is not None: s["enforce_lock"] = float(p.enforce_lock)
         save(c, s); return dash(c, s)
 
