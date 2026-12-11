@@ -58,7 +58,7 @@ function render(d){
  <div class="card"><small>Last 7 Days Inflow</small><b>${fmt(d.inflow7)}</b><small>since ${d.win_from}; older days dropped</small></div>
  <div class="card"><small>Balance Left (7-day inflow)</small><b class="${d.left7<0?'neg':''}">${fmt(d.left7)}</b><small>${d.absorbed>0?'covered by buffer '+fmt(d.absorbed):'inflow − expenses'}</small></div>
  <div class="card"><small>Today's Remaining Limit</small><b class="${d.remaining<0?'neg':''}">${fmt(d.remaining)}</b>
-  <small>Spent ${fmt(d.spent_today)} / limit ${fmt(d.daily_limit)} (7-day inflow ÷ 7, capped by balance left)</small>
+  <small>Spent ${fmt(d.spent_today)} / limit ${fmt(d.daily_limit)} (balance left ÷ 7)</small>
   ${d.overspent?`<div class="warn">⚠️ Over limit${d.uncovered>0?` — ${fmt(d.uncovered)} carries to tomorrow`:' — covered by buffer'}</div>`:''}</div>
  <div class="card"><small>Weekly Buffer Pool</small><b>${fmt(d.buffer)}</b></div>`;
  const tb=$('rows');tb.replaceChildren();
