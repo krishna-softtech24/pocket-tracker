@@ -14,7 +14,10 @@ form{display:flex;flex-wrap:wrap;gap:8px}input,select,button{padding:9px;border:
 input{flex:1;min-width:110px}button{background:var(--a);color:#fff;border:0;cursor:pointer}
 table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px;border-bottom:1px solid var(--b);text-align:left}
 .wrap{overflow-x:auto}#err{color:var(--r);min-height:18px}
+#lg{position:fixed;inset:0;background:var(--bg);display:none;align-items:center;justify-content:center;z-index:9}
+footer{margin:12px 0;font-size:13px}footer a{color:var(--a)}
 </style></head><body>
+<div id="lg"><form id="lgf" class="card" style="min-width:260px;display:block"><h2>🔒 Enter PIN</h2><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="PIN" required style="width:100%;margin-bottom:8px"><button style="width:100%">Open</button><div id="lgerr" class="neg" style="margin-top:6px"></div></form></div>
 <h1>💰 Pocket Money Tracker</h1>
 <div class="grid" id="cards"></div>
 <div class="card" style="margin-bottom:12px"><h2>Add transaction</h2>
@@ -27,15 +30,18 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px;borde
 <input id="famt" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required><input id="frem" placeholder="Label / remark"><button>Move</button></form></div>
 <div class="card" style="margin-bottom:12px"><h2>Settings</h2>
 <form id="sf"><input id="target" type="number" step="1" min="0" placeholder="Savings target T">
-<input id="base" type="number" step="1" min="0" placeholder="Daily limit">
 <label style="align-self:center"><input id="lock" type="checkbox" style="min-width:0"> Block expenses until eligible</label>
 <button>Save</button></form></div>
 <div class="card" style="margin-bottom:12px"><h2>Monthly totals (calendar month)</h2><div class="wrap"><table><thead><tr><th>Month</th><th>Inflow</th><th>Expenses</th><th>Locked exp.</th></tr></thead><tbody id="mrows"></tbody></table></div></div>
 <div class="card"><h2>History (last 60 days)</h2><div class="wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Type</th><th>₹</th><th>Category</th><th>Remarks</th></tr></thead><tbody id="rows"></tbody></table></div></div>
+<footer><a href="/api/export.csv">⬇ History CSV</a> · <a href="/api/export.csv?kind=monthly">⬇ Monthly CSV</a> · <a href="#" id="lo">Logout</a></footer>
 <script>
 const $=id=>document.getElementById(id),fmt=n=>(n<0?'-':'')+'₹'+Math.abs(n).toFixed(2);
-async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b&&JSON.stringify(b)});const j=await r.json();if(!r.ok)throw new Error(j.detail||'Error');return j}
+async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b&&JSON.stringify(b)});if(r.status===401){showLogin();throw new Error('')}const j=await r.json();if(!r.ok)throw new Error(j.detail||'Error');return j}
 let first=true;
+function showLogin(){$('lg').style.display='flex';$('pin').focus()}
+$('lgf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:$('pin').value})});const j=await r.json();if(r.ok){$('lg').style.display='none';$('pin').value='';$('lgerr').textContent='';first=true;run(()=>api('state'))}else $('lgerr').textContent=j.detail||'Error'};
+$('lo').onclick=async e=>{e.preventDefault();await fetch('/api/logout',{method:'POST'});location.reload()};
 function render(d){
  const pct=Math.min(100,d.savings_needed?d.savings_total/d.savings_needed*100:100);
  $('cards').innerHTML=`
@@ -46,19 +52,21 @@ function render(d){
  <div class="card"><small>Locked Savings</small><b>${fmt(d.fd)}</b><small>Spent from here ${fmt(d.locked_out)}</small></div>
  <div class="card"><small>Total Inflow</small><b>${fmt(d.total_in)}</b></div>
  <div class="card"><small>Total Outflow</small><b>${fmt(d.total_out)}</b></div>
+ <div class="card"><small>Last 7 Days Inflow</small><b>${fmt(d.inflow7)}</b><small>since ${d.win_from}; older days dropped</small></div>
+ <div class="card"><small>Balance Left (7-day inflow)</small><b class="${d.left7<0?'neg':''}">${fmt(d.left7)}</b><small>inflow − expenses</small></div>
  <div class="card"><small>Today's Remaining Limit</small><b class="${d.remaining<0?'neg':''}">${fmt(d.remaining)}</b>
-  <small>Spent ${fmt(d.spent_today)} / limit ${fmt(d.daily_limit)}</small>
+  <small>Spent ${fmt(d.spent_today)} / limit ${fmt(d.daily_limit)} (7-day inflow ÷ 7)</small>
   ${d.overspent?`<div class="warn">⚠️ Over limit${d.uncovered>0?` — ${fmt(d.uncovered)} carries to tomorrow`:' — covered by buffer'}</div>`:''}</div>
  <div class="card"><small>Weekly Buffer Pool</small><b>${fmt(d.buffer)}</b></div>`;
  const tb=$('rows');tb.replaceChildren();
  d.tx.forEach(t=>{const tr=tb.insertRow();[t.date,t.time,t.type,(t.type=='inflow'?'+':/expense/.test(t.type)?'-':'↔')+t.amount.toFixed(2),t.category,t.remarks].forEach(v=>tr.insertCell().textContent=v)});
  const mb=$('mrows');mb.replaceChildren();
  d.months.forEach(x=>{const tr=mb.insertRow();[new Date(x.month+'-01').toLocaleDateString('en-IN',{month:'short',year:'numeric'}),fmt(x.inflow),fmt(x.expense),fmt(x.locked)].forEach(v=>tr.insertCell().textContent=v)});
- if(first){$('target').value=d.target;$('base').value=d.base_limit;$('lock').checked=d.enforce_lock;first=false}
+ if(first){$('target').value=d.target;$('lock').checked=d.enforce_lock;first=false}
 }
 const run=async fn=>{try{$('err').textContent='';render(await fn())}catch(e){$('err').textContent=e.message}};
 $('f').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('tx','POST',{type:$('type').value,amount:+$('amount').value,category:$('category').value,remarks:$('remarks').value});$('f').reset();return d})};
 $('ff').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('move','POST',{src:$('msrc').value,dst:$('mdst').value,amount:+$('famt').value,remarks:$('frem').value});$('ff').reset();return d})};
-$('sf').onsubmit=e=>{e.preventDefault();run(()=>api('settings','POST',{target:+$('target').value,base_limit:+$('base').value,enforce_lock:$('lock').checked}))};
+$('sf').onsubmit=e=>{e.preventDefault();run(()=>api('settings','POST',{target:+$('target').value,enforce_lock:$('lock').checked}))};
 run(()=>api('state'));setInterval(()=>api('state').then(render).catch(()=>{}),60000);
 </script></body></html>
