@@ -1,5 +1,6 @@
 import os, threading, hmac, hashlib, time, csv, io
 from datetime import datetime, date, timedelta
+from calendar import monthrange
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Request
@@ -24,12 +25,19 @@ kv = Table("kv", md, Column("k", String(30), primary_key=True), Column("v", Stri
 mon = Table("mon", md, Column("month", String(7), primary_key=True),
     Column("inflow", Float), Column("expense", Float), Column("locked", Float))
 chg = Table("chg", md, Column("date", String(10), primary_key=True), Column("amt", Float))  # overspend charged to buffer per settled day
+ocn = Table("ocn", md, Column("id", Integer, primary_key=True), Column("parent", Integer),
+    Column("name", String(60)), Column("active", Integer))  # parent 0 = category, else subcategory
+oci = Table("oci", md, Column("id", Integer, primary_key=True), Column("sub", Integer), Column("name", String(80)),
+    Column("amount", Float), Column("status", String(10)), Column("active", Integer), Column("mode", String(8)),
+    Column("day", Integer), Column("days", Integer), Column("due", String(10)), Column("last_auto", String(7)),
+    Column("r_at", DateTime), Column("p_at", DateTime), Column("tx_id", Integer),
+    Column("deleted", Integer), Column("del_at", String(10)))
 md.create_all(eng)
 if eng.dialect.name == "postgresql":  # widen old VARCHAR(8) type column (idempotent)
     with eng.begin() as _c: _c.execute(text("ALTER TABLE tx ALTER COLUMN type TYPE VARCHAR(20)"))
 
 DEF = dict(target=100, buffer_start=20, buffer_cap=40, enforce_lock=0,
-           spendable=0, savings=0, fd=0, locked_out=0, total_in=0, total_out=0, buffer=20, carry=0, topup_armed=1)
+           spendable=0, savings=0, fd=0, locked_out=0, total_in=0, total_out=0, buffer=20, carry=0, topup_armed=1, oc=0)
 DATES = ("last_day", "week_start")
 
 def today(): return datetime.now(IST).date()
@@ -90,8 +98,10 @@ def sync(c):
                 c.execute(delete(chg).where(chg.c.date == d.isoformat())); c.execute(insert(chg).values(date=d.isoformat(), amt=cov))
         d += timedelta(1)
     topup(c, s)
+    oc_auto(c, s, t, nnow())
     s["last_day"], s["week_start"] = t.isoformat(), ws.isoformat()
     c.execute(delete(tx).where(tx.c.date < (t - timedelta(60)).isoformat()))
+    c.execute(delete(oci).where(oci.c.deleted == 1, oci.c.del_at < (t - timedelta(60)).isoformat()))
     save(c, s); return s
 
 COLS = dict(inflow="inflow", expense="expense", locked_expense="locked")
@@ -271,7 +281,7 @@ def delete_tx(tid: int):
             src, _, dst = (x["category"] or "").partition(" -> ")
             if src not in names or dst not in names: raise HTTPException(400, "Cannot undo this transfer")
             s[names[dst]] -= a; s[names[src]] += a
-        else: raise HTTPException(400, "Old entry type: correct it with Move money instead")
+        else: raise HTTPException(400, "Managed entry: use Move money or Objective Expense to correct it")
         if ty in COLS: bump(c, x["date"][:7], COLS[ty], -a)
         c.execute(delete(tx).where(tx.c.id == tid))
         topup(c, s); save(c, s); return dash(c, s)
@@ -298,9 +308,211 @@ def reset(p: Reset):
     with lock, eng.begin() as c:
         old = load(c)
         c.execute(delete(tx)); c.execute(delete(mon)); c.execute(delete(chg)); c.execute(delete(kv))
+        c.execute(update(oci).values(status="pending", r_at=None, p_at=None, tx_id=None, last_auto=""))
         s = dict(DEF); s["target"], s["enforce_lock"], s["topup_armed"] = old["target"], old["enforce_lock"], 0
         s["last_day"] = s["week_start"] = today().isoformat()
         save(c, s); return dash(c, s)
+
+# ---------------- Objective Expense ----------------
+STAT = dict(pending="❗", reserved="🔵", paid="🟢")
+H24 = timedelta(hours=24)
+
+def nnow(): return datetime.now(IST).replace(tzinfo=None)
+def nodes(c): return {n["id"]: n for n in c.execute(select(ocn)).mappings().all()}
+def upd(c, iid, **v): c.execute(update(oci).where(oci.c.id == iid).values(**v))
+
+def eff(nm, it):  # item is usable only if it and its subcategory and category are active
+    sub = nm.get(it["sub"]); cat = nm.get(sub["parent"]) if sub else None
+    return bool(it["active"] and sub and sub["active"] and cat and cat["active"])
+
+def node_path(nm, sid):
+    sub = nm.get(sid) or {}; cat = nm.get(sub.get("parent")) or {}
+    return f'{cat.get("name", "?")} > {sub.get("name", "?")}'
+
+def armed_ym(t, day):  # this month's key once the monthly date has arrived, else ""
+    return t.strftime("%Y-%m") if t.day >= min(day, monthrange(t.year, t.month)[1]) else ""
+
+def nxt_monthly(day, t):
+    d = date(t.year, t.month, min(day, monthrange(t.year, t.month)[1]))
+    if d < t:
+        y, mo = t.year + (t.month == 12), t.month % 12 + 1
+        d = date(y, mo, min(day, monthrange(y, mo)[1]))
+    return d
+
+def oc_log(c, ty, amt, path, name, now):
+    r = c.execute(insert(tx).values(ts=now, date=now.date().isoformat(), time=now.strftime("%H:%M:%S"),
+        type=ty, amount=amt, category=path[:60], remarks=name[:200], eligible=1))
+    return r.inserted_primary_key[0]
+
+def reserve(c, s, nm, it, now, auto=False):  # Locked Savings -> Objective pool
+    if s["fd"] + 1e-9 < it["amount"]: return False
+    s["fd"] -= it["amount"]; s["oc"] += it["amount"]
+    upd(c, it["id"], status="reserved", r_at=now)
+    oc_log(c, "obj_reserve", it["amount"], node_path(nm, it["sub"]), it["name"] + (" (auto)" if auto else ""), now)
+    return True
+
+def unreserve(c, s, nm, it, now):  # Objective pool -> Locked Savings
+    s["oc"] -= it["amount"]; s["fd"] += it["amount"]
+    upd(c, it["id"], status="pending", r_at=None)
+    oc_log(c, "obj_unreserve", it["amount"], node_path(nm, it["sub"]), it["name"], now)
+
+def pay(c, s, nm, it, now):  # pays from the pool; statement entry; not in daily/7-day figures
+    s["oc"] -= it["amount"]; s["locked_out"] += it["amount"]
+    tid = oc_log(c, "obj_paid", it["amount"], node_path(nm, it["sub"]), it["name"], now)
+    upd(c, it["id"], status="paid", p_at=now, tx_id=tid)
+    bump(c, now.strftime("%Y-%m"), "locked", it["amount"])
+
+def unpay(c, s, it):
+    s["oc"] += it["amount"]; s["locked_out"] -= it["amount"]
+    if it["tx_id"]: c.execute(update(tx).where(tx.c.id == it["tx_id"]).values(type="obj_undone"))
+    bump(c, it["p_at"].strftime("%Y-%m"), "locked", -it["amount"])
+    upd(c, it["id"], status="reserved", p_at=None, tx_id=None)
+
+def oc_auto(c, s, t, now):  # monthly items: auto-Reserve on/after the date if Locked Savings is enough
+    nm = nodes(c)
+    for it in c.execute(select(oci).where(oci.c.deleted == 0, oci.c.mode == "monthly",
+                        oci.c.status == "pending", oci.c.active == 1)).mappings().all():
+        ym = armed_ym(t, it["day"])
+        if not ym or it["last_auto"] == ym or not eff(nm, it): continue
+        reserve(c, s, nm, it, now, True)  # insufficient -> stays pending for a manual R
+        upd(c, it["id"], last_auto=ym)
+
+def item_view(it, nm, now, t):
+    st, e = it["status"], eff(nm, it)
+    done = st == "paid" and now - it["p_at"] >= H24
+    r_undo = st == "reserved" and now - it["r_at"] < H24
+    d = nxt_monthly(it["day"], t) if it["mode"] == "monthly" else (date.fromisoformat(it["due"]) if it["due"] else None)
+    return dict(id=it["id"], sub=it["sub"], name=it["name"], amount=it["amount"], st=st,
+        icon="✅" if done else STAT[st],
+        r="hide" if st == "paid" or (st == "reserved" and not r_undo) else ("on" if e else "off"),
+        p="hide" if done else ("off" if st == "pending" or not e else "on"),
+        active=bool(it["active"]), eff=e, mode=it["mode"], day=it["day"], days=it["days"],
+        due=d.isoformat() if d else "", left=(d - t).days if d else None)
+
+def oc_tree(c, s):
+    t, now, nm = today(), nnow(), nodes(c)
+    items = c.execute(select(oci).where(oci.c.deleted == 0).order_by(oci.c.id)).mappings().all()
+    views = [item_view(i, nm, now, t) for i in items]
+    active = sum(v["amount"] for v in views if v["st"] == "reserved" and v["eff"])
+    cats = [dict(id=cid, name=n["name"], active=bool(n["active"]), subs=[
+                dict(id=sid, name=sn["name"], active=bool(sn["active"]), items=[v for v in views if v["sub"] == sid])
+                for sid, sn in nm.items() if sn["parent"] == cid])
+            for cid, n in nm.items() if n["parent"] == 0]
+    return dict(pool=round(s["oc"], 2), active=round(active, 2), cats=cats)
+
+def pack(c, s):
+    save(c, s); return {"oc": oc_tree(c, s), "state": dash(c, s)}
+
+@app.get("/api/oc")
+def oc_get():
+    with lock, eng.begin() as c: return pack(c, sync(c))
+
+class Node(BaseModel):
+    parent: int = 0
+    name: str
+
+@app.post("/api/oc/node")
+def oc_node(p: Node):
+    name = p.name.strip()[:60]
+    if not name: raise HTTPException(400, "Name required")
+    with lock, eng.begin() as c:
+        s = sync(c); nm = nodes(c)
+        if p.parent and (p.parent not in nm or nm[p.parent]["parent"] != 0): raise HTTPException(400, "Pick a category")
+        c.execute(insert(ocn).values(parent=p.parent, name=name, active=1))
+        return pack(c, s)
+
+@app.post("/api/oc/node/{nid}/toggle")
+def oc_node_toggle(nid: int):
+    with lock, eng.begin() as c:
+        s = sync(c); n = nodes(c).get(nid)
+        if not n: raise HTTPException(404, "Not found")
+        c.execute(update(ocn).where(ocn.c.id == nid).values(active=0 if n["active"] else 1))
+        return pack(c, s)
+
+@app.delete("/api/oc/node/{nid}")
+def oc_node_del(nid: int):
+    with lock, eng.begin() as c:
+        s = sync(c); nm = nodes(c); now, t = nnow(), today()
+        if nid not in nm: raise HTTPException(404, "Not found")
+        ids = [nid] + [i for i, n in nm.items() if n["parent"] == nid]
+        for it in c.execute(select(oci).where(oci.c.sub.in_(ids), oci.c.deleted == 0)).mappings().all():
+            if it["status"] == "reserved": unreserve(c, s, nm, it, now)
+            upd(c, it["id"], deleted=1, del_at=t.isoformat())
+        c.execute(delete(ocn).where(ocn.c.id.in_(ids)))
+        return pack(c, s)
+
+class NewItem(BaseModel):
+    sub: int
+    name: str
+    amount: float
+    mode: Literal["date", "monthly", "days"] = "date"
+    day: int = 1
+    days: int = 0
+    due: str = ""
+
+@app.post("/api/oc/item")
+def oc_item(p: NewItem):
+    name = p.name.strip()[:80]
+    if not name or p.amount <= 0: raise HTTPException(400, "Name and amount > 0 required")
+    with lock, eng.begin() as c:
+        s = sync(c); nm = nodes(c); t = today(); due, last = "", ""
+        if p.sub not in nm or nm[p.sub]["parent"] == 0: raise HTTPException(400, "Pick a subcategory")
+        if p.mode == "date":
+            try: due = date.fromisoformat(p.due).isoformat()
+            except ValueError: raise HTTPException(400, "Pick a due date")
+        elif p.mode == "days":
+            if p.days < 1: raise HTTPException(400, "Days must be 1 or more")
+            due = (t + timedelta(p.days)).isoformat()
+        else:
+            if not 1 <= p.day <= 31: raise HTTPException(400, "Day must be 1-31")
+            last = armed_ym(t, p.day)  # date already passed this month -> first auto-reserve is next month
+        c.execute(insert(oci).values(sub=p.sub, name=name, amount=p.amount, status="pending", active=1, mode=p.mode,
+            day=p.day, days=p.days, due=due, last_auto=last, deleted=0))
+        return pack(c, s)
+
+class Act(BaseModel):
+    sub: int = 0
+
+@app.post("/api/oc/item/{iid}/{act}")
+def oc_act(iid: int, act: str, p: Optional[Act] = None):
+    with lock, eng.begin() as c:
+        s = sync(c); nm = nodes(c); now, t = nnow(), today()
+        it = c.execute(select(oci).where(oci.c.id == iid, oci.c.deleted == 0)).mappings().first()
+        if not it: raise HTTPException(404, "Item not found")
+        st, e = it["status"], eff(nm, it)
+        done = st == "paid" and now - it["p_at"] >= H24
+        if act == "r":
+            if not e: raise HTTPException(400, "Item is inactive")
+            if st == "pending":
+                if not reserve(c, s, nm, it, now): raise HTTPException(400, "Not enough Locked Savings")
+            elif st == "reserved" and now - it["r_at"] < H24: unreserve(c, s, nm, it, now)
+            else: raise HTTPException(400, "Reservation is locked")
+        elif act == "p":
+            if not e: raise HTTPException(400, "Item is inactive")
+            if st == "reserved":
+                if s["oc"] + 1e-9 < it["amount"]: raise HTTPException(400, "Objective pool too low")
+                pay(c, s, nm, it, now)
+            elif st == "paid" and not done: unpay(c, s, it)
+            elif st == "pending": raise HTTPException(400, "Reserve first (R)")
+            else: raise HTTPException(400, "Payment is locked")
+        elif act == "reset":
+            if not done:  # before ✅: undo payment/reservation back to their pools
+                if st == "paid": unpay(c, s, it)
+                if st in ("paid", "reserved"): unreserve(c, s, nm, it, now)
+            v = dict(status="pending", r_at=None, p_at=None, tx_id=None)  # after ✅: past entries stay untouched
+            if it["mode"] == "days": v["due"] = (t + timedelta(it["days"])).isoformat()
+            if it["mode"] == "monthly": v["last_auto"] = armed_ym(t, it["day"])
+            upd(c, iid, **v)
+        elif act == "delete":
+            if st == "reserved": unreserve(c, s, nm, it, now)  # return unspent reserved funds
+            upd(c, iid, deleted=1, del_at=t.isoformat())
+        elif act == "toggle": upd(c, iid, active=0 if it["active"] else 1)
+        elif act == "move":
+            tgt = nm.get(p.sub if p else 0)
+            if not tgt or tgt["parent"] == 0: raise HTTPException(400, "Pick a subcategory")
+            upd(c, iid, sub=tgt["id"])
+        else: raise HTTPException(404, "Unknown action")
+        return pack(c, s)
 
 @app.post("/api/settings")
 def settings(p: Settings):
