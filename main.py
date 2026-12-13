@@ -318,16 +318,20 @@ STAT = dict(pending="❗", reserved="🔵", paid="🟢")
 H24 = timedelta(hours=24)
 
 def nnow(): return datetime.now(IST).replace(tzinfo=None)
-def nodes(c): return {n["id"]: n for n in c.execute(select(ocn)).mappings().all()}
+def nodes(c): return {n["id"]: n for n in c.execute(select(ocn).order_by(ocn.c.id)).mappings().all()}
 def upd(c, iid, **v): c.execute(update(oci).where(oci.c.id == iid).values(**v))
 
-def eff(nm, it):  # item is usable only if it and its subcategory and category are active
-    sub = nm.get(it["sub"]); cat = nm.get(sub["parent"]) if sub else None
-    return bool(it["active"] and sub and sub["active"] and cat and cat["active"])
+def chain(nm, nid):  # node -> its ancestors up to the top category
+    out = []
+    while nid and nid in nm and len(out) < 50:
+        out.append(nm[nid]); nid = nm[nid]["parent"]
+    return out
 
-def node_path(nm, sid):
-    sub = nm.get(sid) or {}; cat = nm.get(sub.get("parent")) or {}
-    return f'{cat.get("name", "?")} > {sub.get("name", "?")}'
+def eff(nm, it):  # usable only if the item and every node above it are active
+    ch = chain(nm, it["sub"])
+    return bool(it["active"] and ch and all(n["active"] for n in ch))
+
+def node_path(nm, sid): return " > ".join(n["name"] for n in reversed(chain(nm, sid))) or "?"
 
 def armed_ym(t, day):  # this month's key once the monthly date has arrived, else ""
     return t.strftime("%Y-%m") if t.day >= min(day, monthrange(t.year, t.month)[1]) else ""
@@ -394,11 +398,10 @@ def oc_tree(c, s):
     items = c.execute(select(oci).where(oci.c.deleted == 0).order_by(oci.c.id)).mappings().all()
     views = [item_view(i, nm, now, t) for i in items]
     active = sum(v["amount"] for v in views if v["st"] == "reserved" and v["eff"])
-    cats = [dict(id=cid, name=n["name"], active=bool(n["active"]), subs=[
-                dict(id=sid, name=sn["name"], active=bool(sn["active"]), items=[v for v in views if v["sub"] == sid])
-                for sid, sn in nm.items() if sn["parent"] == cid])
-            for cid, n in nm.items() if n["parent"] == 0]
-    return dict(pool=round(s["oc"], 2), active=round(active, 2), cats=cats)
+    def build(pid):
+        return [dict(id=i, name=n["name"], active=bool(n["active"]), items=[v for v in views if v["sub"] == i], kids=build(i))
+                for i, n in nm.items() if n["parent"] == pid]
+    return dict(pool=round(s["oc"], 2), active=round(active, 2), tree=build(0))
 
 def pack(c, s):
     save(c, s); return {"oc": oc_tree(c, s), "state": dash(c, s)}
@@ -417,7 +420,7 @@ def oc_node(p: Node):
     if not name: raise HTTPException(400, "Name required")
     with lock, eng.begin() as c:
         s = sync(c); nm = nodes(c)
-        if p.parent and (p.parent not in nm or nm[p.parent]["parent"] != 0): raise HTTPException(400, "Pick a category")
+        if p.parent and p.parent not in nm: raise HTTPException(400, "Pick a parent")
         c.execute(insert(ocn).values(parent=p.parent, name=name, active=1))
         return pack(c, s)
 
@@ -434,7 +437,8 @@ def oc_node_del(nid: int):
     with lock, eng.begin() as c:
         s = sync(c); nm = nodes(c); now, t = nnow(), today()
         if nid not in nm: raise HTTPException(404, "Not found")
-        ids = [nid] + [i for i, n in nm.items() if n["parent"] == nid]
+        ids = [nid]
+        for i in ids: ids += [k for k, n in nm.items() if n["parent"] == i and k not in ids]  # all descendants
         for it in c.execute(select(oci).where(oci.c.sub.in_(ids), oci.c.deleted == 0)).mappings().all():
             if it["status"] == "reserved": unreserve(c, s, nm, it, now)
             upd(c, it["id"], deleted=1, del_at=t.isoformat())
@@ -456,7 +460,7 @@ def oc_item(p: NewItem):
     if not name or p.amount <= 0: raise HTTPException(400, "Name and amount > 0 required")
     with lock, eng.begin() as c:
         s = sync(c); nm = nodes(c); t = today(); due, last = "", ""
-        if p.sub not in nm or nm[p.sub]["parent"] == 0: raise HTTPException(400, "Pick a subcategory")
+        if p.sub not in nm: raise HTTPException(400, "Pick a category")
         if p.mode == "date":
             try: due = date.fromisoformat(p.due).isoformat()
             except ValueError: raise HTTPException(400, "Pick a due date")
@@ -509,7 +513,7 @@ def oc_act(iid: int, act: str, p: Optional[Act] = None):
         elif act == "toggle": upd(c, iid, active=0 if it["active"] else 1)
         elif act == "move":
             tgt = nm.get(p.sub if p else 0)
-            if not tgt or tgt["parent"] == 0: raise HTTPException(400, "Pick a subcategory")
+            if not tgt: raise HTTPException(400, "Pick a category")
             upd(c, iid, sub=tgt["id"])
         else: raise HTTPException(404, "Unknown action")
         return pack(c, s)
