@@ -532,4 +532,3 @@ def purge():
 
 @app.get("/")
 def index(): return FileResponse(os.path.join(os.path.dirname(__file__), "static", "index.html"))
-
