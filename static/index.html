@@ -20,11 +20,15 @@ footer{margin:12px 0;font-size:13px}footer a{color:var(--a)}
 #dw{position:fixed;inset:0;z-index:8;visibility:hidden}#dw.open{visibility:visible}
 #dwb{position:absolute;inset:0;background:#0007;opacity:0;transition:opacity .2s}#dw.open #dwb{opacity:1}
 #dw aside{position:absolute;top:0;bottom:0;left:0;width:min(92vw,440px);background:var(--bg);overflow-y:auto;padding:12px;transform:translateX(-100%);transition:transform .2s}#dw.open aside{transform:none}
-summary{cursor:pointer;font-weight:600;padding:4px 0}details details{margin-left:10px}
-.ir{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px;border-bottom:1px solid var(--b)}.ir .nm{flex:1;min-width:120px}
+summary{display:flex;align-items:center;gap:10px;cursor:pointer;font-weight:600;padding:5px 0;list-style:none}
+summary::-webkit-details-marker{display:none}summary::before{content:'▸';width:12px;flex:none}details[open]>summary::before{content:'▾'}
+summary .lbl{flex:1;min-width:0;overflow-wrap:anywhere}.acts{display:flex;flex-wrap:wrap;gap:6px;margin-left:auto;align-items:center}
+details details{margin-left:12px}
+.ir{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:8px 6px;border-bottom:1px solid var(--b)}.ir .info{flex:1 1 170px;min-width:0;overflow-wrap:anywhere}
 .ir.off{opacity:.5}.ir.due{background:#fee2e2;color:#991b1b;border-radius:6px}
-.ir button,summary button{padding:3px 8px;font-size:13px}.rb{background:var(--a)}.pb{background:var(--g)}.gb{background:#6b7280}.db{background:var(--r)}button:disabled{opacity:.35}
-.sq{text-align:center;margin:8px 0}
+.acts button{padding:4px 10px;font-size:13px}.acts select{width:auto;max-width:96px;padding:4px}
+.rb{background:var(--a)}.pb{background:var(--g)}.gb{background:#6b7280}.db{background:var(--r)}button:disabled{opacity:.35}
+.sq{text-align:center;margin:8px 0}.pk{display:flex;flex-wrap:wrap;gap:6px;width:100%}.pk select{flex:1 1 130px;min-width:0}.hint{width:100%;color:var(--m);font-size:12px}
 </style></head><body>
 <div id="lg"><form id="lgf" class="card" style="min-width:260px;display:block"><h2>🔒 Enter PIN</h2><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="PIN" required style="width:100%;margin-bottom:8px"><button style="width:100%">Open</button><div id="lgerr" class="neg" style="margin-top:6px"></div></form></div>
 <button id="hb">☰</button>
@@ -39,8 +43,8 @@ summary{cursor:pointer;font-weight:600;padding:4px 0}details details{margin-left
 <div class="card sq"><small>Objective Expense Collection</small><b id="ocpool">₹0.00</b><small>Active reserved items: <span id="ocact">₹0.00</span></small></div>
 <div id="ocerr" class="neg" style="min-height:18px"></div>
 <form id="ocf1"><input id="ocn1" placeholder="New category" required><button>+ Category</button></form>
-<form id="ocf2" style="margin-top:6px"><select id="ocs2"></select><input id="ocn2" placeholder="New subcategory" required><button>+ Sub</button></form>
-<form id="ocf3" style="margin-top:6px"><select id="ocs3"></select><input id="ocn3" placeholder="Expense name" required><input id="oca3" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required>
+<form id="ocf2" style="margin-top:6px"><small class="hint">Add subcategory inside:</small><div class="pk" id="pk2"></div><input id="ocn2" placeholder="New subcategory name" required><button>+ Sub</button></form>
+<form id="ocf3" style="margin-top:6px"><small class="hint">Add expense item inside:</small><div class="pk" id="pk3"></div><input id="ocn3" placeholder="Expense name" required><input id="oca3" type="number" step="0.01" min="0.01" placeholder="Amount ₹" required>
 <select id="ocm3"><option value="date">Due date</option><option value="monthly">Monthly date</option><option value="days">Day countdown</option></select><input id="ocv3" type="date" required><button>+ Item</button></form>
 <div id="octree" style="margin-top:8px"></div>
 </details></aside></div>
@@ -96,38 +100,47 @@ $('rb').onclick=()=>{if(confirm('Reset weekly buffer?'))run(()=>api('reset_buffe
 $('rf').onsubmit=e=>{e.preventDefault();run(async()=>{const d=await api('reset','POST',{confirm:$('rtxt').value});$('rtxt').value='';first=true;return d})};
 const el=(t,a={},...k)=>{const e=document.createElement(t);Object.assign(e,a);e.append(...k);return e};
 const btn=(t,f,cls='',dis=false)=>el('button',{textContent:t,className:cls,disabled:dis,onclick:e=>{e.preventDefault();e.stopPropagation();f()}});
-const openIds=new Set(),setv=(s,v)=>{if([...s.options].some(x=>x.value===v))s.value=v};
-const det=(k,t,b)=>{const d=el('details',{open:openIds.has(k),ontoggle:()=>d.open?openIds.add(k):openIds.delete(k)});d.append(el('summary',{},t,...b));return d};
+const openIds=new Set();
+const det=(k,t,b)=>{const d=el('details',{open:openIds.has(k),ontoggle:()=>d.open?openIds.add(k):openIds.delete(k)});d.append(el('summary',{},el('span',{className:'lbl',textContent:t}),el('span',{className:'acts'},...b)));return d};
 const ocRun=async f=>{try{$('ocerr').textContent='';await f()}catch(e){$('ocerr').textContent=e.message}};
 async function oc(p,m='POST',b={}){const j=await api(p,m,b);renderOC(j.oc);render(j.state)}
 async function ocLoad(){try{const j=await api('oc');renderOC(j.oc)}catch(e){}}
+const flat=(tr,p='')=>tr.flatMap(n=>{const l=p+n.name;return [[n.id,l],...flat(n.kids,l+' > ')]});
+function picker(box){
+ const P={tree:[],path:[]};
+ P.get=()=>P.path.length?P.path[P.path.length-1]:0;
+ P.draw=()=>{box.replaceChildren();let lvl=P.tree;
+  if(!lvl.length)box.append(el('small',{textContent:'Create a category first'}));
+  for(let i=0;lvl&&lvl.length;i++){
+   const s=el('select',{onchange:()=>{P.path=P.path.slice(0,i);if(s.value)P.path.push(+s.value);P.draw()}},el('option',{value:'',textContent:i?'— directly here —':'Select category'}));
+   lvl.forEach(n=>s.append(el('option',{value:n.id,textContent:n.name})));
+   s.value=P.path[i]?String(P.path[i]):'';box.append(s);
+   const n=lvl.find(x=>x.id==P.path[i]);lvl=n?n.kids:null}};
+ P.set=tree=>{P.tree=tree;const ok=[];let lvl=tree;for(const id of P.path){const n=lvl&&lvl.find(x=>x.id==id);if(!n)break;ok.push(id);lvl=n.kids}P.path=ok;P.draw()};
+ return P}
+const P2=picker($('pk2')),P3=picker($('pk3'));
 function itemRow(i,subs){
  const live=!['🟢','✅'].includes(i.icon),hl=live&&i.left!==null&&i.left<=0;
  const dt=i.mode=='monthly'?'monthly '+i.day+' · next '+i.due:(i.due?(i.left>0?i.left+'d left':i.left==0?'DUE TODAY':-i.left+'d overdue')+' · '+i.due:'');
- const row=el('div',{className:'ir'+(i.eff?'':' off')+(hl?' due':'')},el('span',{textContent:i.icon}),el('span',{className:'nm',textContent:i.name+' · '+fmt(i.amount)}),el('small',{textContent:dt}));
- const go=(a,b)=>()=>ocRun(()=>oc('oc/item/'+i.id+'/'+a,'POST',b||{}));
- if(i.r!='hide')row.append(btn('R',go('r'),'rb',i.r=='off'));
- if(i.p!='hide')row.append(btn('P',go('p'),'pb',i.p=='off'));
- row.append(btn('Reset',go('reset'),'gb'),btn('Delete',()=>confirm('Delete this item? History is kept.')&&go('delete')(),'db'),btn(i.active?'On':'Off',go('toggle'),'gb'));
- const mv=el('select',{onchange:()=>{if(mv.value)go('move',{sub:+mv.value})()}},el('option',{value:'',textContent:'⇄'}));
+ const row=el('div',{className:'ir'+(i.eff?'':' off')+(hl?' due':'')},el('div',{className:'info'},el('div',{textContent:i.icon+' '+i.name+' · '+fmt(i.amount)}),el('small',{textContent:dt})));
+ const go=(a,b)=>()=>ocRun(()=>oc('oc/item/'+i.id+'/'+a,'POST',b||{})),acts=el('div',{className:'acts'});
+ if(i.r!='hide')acts.append(btn('R',go('r'),'rb',i.r=='off'));
+ if(i.p!='hide')acts.append(btn('P',go('p'),'pb',i.p=='off'));
+ acts.append(btn('Reset',go('reset'),'gb'),btn('Delete',()=>confirm('Delete this item? History is kept.')&&go('delete')(),'db'),btn(i.active?'On':'Off',go('toggle'),'gb'));
+ const mv=el('select',{onchange:()=>{if(mv.value)go('move',{sub:+mv.value})()}},el('option',{value:'',textContent:'⇄ Move'}));
  subs.forEach(([id,l])=>mv.append(el('option',{value:id,textContent:l})));
- row.append(mv);return row}
+ acts.append(mv);row.append(acts);return row}
+function nodeEl(n,subs){
+ const d=det('n'+n.id,n.name+(n.active?'':' (off)'),[btn(n.active?'On':'Off',()=>ocRun(()=>oc('oc/node/'+n.id+'/toggle')),'gb'),btn('🗑',()=>confirm('Remove "'+n.name+'" with everything inside it?')&&ocRun(()=>oc('oc/node/'+n.id,'DELETE')),'db')]);
+ n.items.forEach(i=>d.append(itemRow(i,subs)));n.kids.forEach(k=>d.append(nodeEl(k,subs)));return d}
 function renderOC(o){
  $('ocpool').textContent=fmt(o.pool);$('ocact').textContent=fmt(o.active);
- const subs=o.cats.flatMap(c=>c.subs.map(s=>[s.id,c.name+' > '+s.name])),cs=$('ocs2'),ss=$('ocs3'),k=[cs.value,ss.value];
- cs.replaceChildren(...o.cats.map(c=>el('option',{value:c.id,textContent:c.name})));
- ss.replaceChildren(...subs.map(([id,l])=>el('option',{value:id,textContent:l})));setv(cs,k[0]);setv(ss,k[1]);
- const root=$('octree');root.replaceChildren();
- o.cats.forEach(c=>{
-  const cd=det('c'+c.id,c.name+(c.active?'':' (off)'),[btn('⏻',()=>ocRun(()=>oc('oc/node/'+c.id+'/toggle')),'gb'),btn('🗑',()=>confirm('Remove this category with all its items?')&&ocRun(()=>oc('oc/node/'+c.id,'DELETE')),'db')]);
-  c.subs.forEach(s=>{
-   const sd=det('s'+s.id,s.name+(s.active?'':' (off)'),[btn('⏻',()=>ocRun(()=>oc('oc/node/'+s.id+'/toggle')),'gb'),btn('🗑',()=>confirm('Remove this subcategory with its items?')&&ocRun(()=>oc('oc/node/'+s.id,'DELETE')),'db')]);
-   s.items.forEach(i=>sd.append(itemRow(i,subs)));cd.append(sd)});
-  root.append(cd)})}
+ const subs=flat(o.tree);P2.set(o.tree);P3.set(o.tree);
+ $('octree').replaceChildren(...o.tree.map(n=>nodeEl(n,subs)))}
 $('hb').onclick=()=>$('dw').classList.add('open');$('dx').onclick=$('dwb').onclick=()=>$('dw').classList.remove('open');
 $('ocf1').onsubmit=e=>{e.preventDefault();ocRun(async()=>{await oc('oc/node','POST',{parent:0,name:$('ocn1').value});$('ocf1').reset()})};
-$('ocf2').onsubmit=e=>{e.preventDefault();ocRun(async()=>{if(!$('ocs2').value)throw new Error('Create a category first');await oc('oc/node','POST',{parent:+$('ocs2').value,name:$('ocn2').value});$('ocn2').value=''})};
+$('ocf2').onsubmit=e=>{e.preventDefault();ocRun(async()=>{if(!P2.get())throw new Error('Select a category first');await oc('oc/node','POST',{parent:P2.get(),name:$('ocn2').value});$('ocn2').value=''})};
 $('ocm3').onchange=()=>{const m=$('ocm3').value,v=$('ocv3');v.value='';v.type=m=='date'?'date':'number';v.placeholder=m=='monthly'?'Day of month 1-31':'Days';v.min=1;v.max=m=='monthly'?31:''};
-$('ocf3').onsubmit=e=>{e.preventDefault();const m=$('ocm3').value,v=$('ocv3').value;ocRun(async()=>{if(!$('ocs3').value)throw new Error('Create a subcategory first');await oc('oc/item','POST',{sub:+$('ocs3').value,name:$('ocn3').value,amount:+$('oca3').value,mode:m,day:m=='monthly'?+v:1,days:m=='days'?+v:0,due:m=='date'?v:''});$('ocn3').value='';$('oca3').value='';$('ocv3').value=''})};
+$('ocf3').onsubmit=e=>{e.preventDefault();const m=$('ocm3').value,v=$('ocv3').value;ocRun(async()=>{if(!P3.get())throw new Error('Select a category first');await oc('oc/item','POST',{sub:P3.get(),name:$('ocn3').value,amount:+$('oca3').value,mode:m,day:m=='monthly'?+v:1,days:m=='days'?+v:0,due:m=='date'?v:''});$('ocn3').value='';$('oca3').value='';$('ocv3').value=''})};
 run(()=>api('state'));ocLoad();setInterval(()=>{api('state').then(render).catch(()=>{});ocLoad()},60000);
 </script></body></html>
