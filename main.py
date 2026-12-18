@@ -1,10 +1,11 @@
-import os, threading, hmac, hashlib, time, csv, io
+import os, re, threading, hmac, hashlib, time, csv, io
 from datetime import datetime, date, timedelta
 from calendar import monthrange
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from sqlalchemy import (create_engine, MetaData, Table, Column, Integer, String,
                         Float, DateTime, select, insert, delete, func, text, update)
@@ -32,12 +33,17 @@ oci = Table("oci", md, Column("id", Integer, primary_key=True), Column("sub", In
     Column("day", Integer), Column("days", Integer), Column("due", String(10)), Column("last_auto", String(7)),
     Column("r_at", DateTime), Column("p_at", DateTime), Column("tx_id", Integer),
     Column("deleted", Integer), Column("del_at", String(10)))
+usr = Table("usr", md, Column("id", Integer, primary_key=True), Column("name", String(30), unique=True),
+    Column("pw", String(200)), Column("status", String(10)), Column("role", String(8)),
+    Column("created", DateTime), Column("last_login", DateTime), Column("last_seen", DateTime))
+acl = Table("acl", md, Column("id", Integer, primary_key=True), Column("ts", DateTime), Column("uname", String(40)),
+    Column("event", String(20)), Column("ip", String(45)), Column("ua", String(150)), Column("note", String(100)))
 md.create_all(eng)
 if eng.dialect.name == "postgresql":  # widen old VARCHAR(8) type column (idempotent)
     with eng.begin() as _c: _c.execute(text("ALTER TABLE tx ALTER COLUMN type TYPE VARCHAR(20)"))
 
 DEF = dict(target=100, buffer_start=20, buffer_cap=40, enforce_lock=0,
-           spendable=0, savings=0, fd=0, locked_out=0, total_in=0, total_out=0, buffer=20, carry=0, topup_armed=1, oc=0)
+           spendable=0, savings=0, fd=0, locked_out=0, total_in=0, total_out=0, buffer=20, carry=0, topup_armed=1, oc=0, auto_viewer=0)
 DATES = ("last_day", "week_start")
 
 def today(): return datetime.now(IST).date()
@@ -102,6 +108,7 @@ def sync(c):
     s["last_day"], s["week_start"] = t.isoformat(), ws.isoformat()
     c.execute(delete(tx).where(tx.c.date < (t - timedelta(60)).isoformat()))
     c.execute(delete(oci).where(oci.c.deleted == 1, oci.c.del_at < (t - timedelta(60)).isoformat()))
+    c.execute(delete(acl).where(acl.c.ts < nnow() - timedelta(60)))
     save(c, s); return s
 
 COLS = dict(inflow="inflow", expense="expense", locked_expense="locked")
@@ -148,38 +155,208 @@ class Settings(BaseModel):
 
 app = FastAPI()
 
-PIN = os.getenv("APP_PIN", "")  # set in Render env; empty = no login
-def token(): return hmac.new((os.getenv("SECRET_KEY") or "pt").encode(), ("ok" + PIN).encode(), hashlib.sha256).hexdigest()
-fails = {}
+PIN = os.getenv("APP_PIN", "")
+ADMIN = (os.getenv("ADMIN_USER") or "admin").strip().lower()
+ADMIN_PW = os.getenv("ADMIN_PASSWORD") or PIN  # empty = accounts off (open app)
+KEY = hashlib.sha256((os.getenv("SECRET_KEY") or URL).encode()).digest()
+fails, signups = {}, {}
+
+def hpw(pw, salt=None):
+    salt = salt or os.urandom(16).hex()
+    return salt + "$" + hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+
+def vpw(pw, stored):
+    salt, _, h = stored.partition("$")
+    try: calc = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+    except ValueError: return False
+    return hmac.compare_digest(calc.encode(), h.encode())
+
+DUMMY = hpw("x")  # keeps login timing similar for unknown usernames
+
+def sig(uid, exp, pw): return hmac.new(KEY, f'{uid}.{exp}.{pw[:16]}'.encode(), hashlib.sha256).hexdigest()
+
+def mk_token(u): exp = int(time.time()) + 30 * 86400; return f'{u["id"]}.{exp}.{sig(u["id"], exp, u["pw"])}'
+
+def read_user(tok):  # valid signature + account still approved (so Revoke is instant)
+    try:
+        uid, exp, sg = tok.split("."); uid, exp = int(uid), int(exp)
+    except ValueError: return None
+    if exp < time.time(): return None
+    with eng.begin() as c:
+        u = c.execute(select(usr).where(usr.c.id == uid)).mappings().first()
+        if not u or u["status"] != "approved": return None
+        if not hmac.compare_digest(sg.encode(), sig(uid, exp, u["pw"]).encode()): return None
+        now = nnow()
+        if not u["last_seen"] or now - u["last_seen"] > timedelta(seconds=60):
+            c.execute(update(usr).where(usr.c.id == uid).values(last_seen=now))
+        return dict(id=u["id"], name=u["name"], role=u["role"])
+
+def ensure_admin():
+    if not ADMIN_PW: return
+    with eng.begin() as c:
+        u = c.execute(select(usr).where(usr.c.name == ADMIN)).mappings().first()
+        if not u: c.execute(insert(usr).values(name=ADMIN, pw=hpw(ADMIN_PW), status="approved", role="admin", created=nnow()))
+        elif not vpw(ADMIN_PW, u["pw"]) or u["role"] != "admin" or u["status"] != "approved":
+            c.execute(update(usr).where(usr.c.id == u["id"]).values(pw=hpw(ADMIN_PW), status="approved", role="admin"))
+
+def ip_of(req): return (req.headers.get("x-forwarded-for") or (req.client.host if req.client else "")).split(",")[0].strip()[:45]
+
+def alog(c, who, ev, req, note=""):
+    c.execute(insert(acl).values(ts=nnow(), uname=who[:40], event=ev, ip=ip_of(req),
+        ua=(req.headers.get("user-agent") or "")[:150], note=note[:100]))
+
+WRITE_OK = ("admin", "editor")  # anything else (viewer, old "member") is read-only
+ADMIN_ONLY = ("/api/settings", "/api/reset", "/api/reset_buffer")
+
+def admin_ok(u, tok):  # admin re-entered the password within the last 10 minutes
+    try:
+        uid, exp, sg = tok.split("."); uid, exp = int(uid), int(exp)
+    except ValueError: return False
+    if u["role"] != "admin" or uid != u["id"] or exp < time.time(): return False
+    with eng.begin() as c: row = c.execute(select(usr.c.pw).where(usr.c.id == uid)).first()
+    return bool(row) and hmac.compare_digest(sg.encode(), sig(uid, exp, "A" + row[0]).encode())
 
 @app.middleware("http")
 async def gate(req: Request, call_next):
     p = req.url.path
-    if PIN and p.startswith("/api/") and p != "/api/login":
-        if not hmac.compare_digest(req.cookies.get("pt", "").encode(), token().encode()):
-            return JSONResponse({"detail": "Login required"}, 401)
+    if ADMIN_PW and p.startswith("/api/") and p not in ("/api/login", "/api/signup"):
+        u = await run_in_threadpool(read_user, req.cookies.get("pt", ""))  # role comes from the database, never from the browser
+        if not u: return JSONResponse({"detail": "Login required"}, 401)
+        if req.method != "GET" and p != "/api/logout" and u["role"] not in WRITE_OK:
+            return JSONResponse({"detail": "Viewer access is read-only"}, 403)
+        if p in ADMIN_ONLY or (p.startswith("/api/admin/") and p != "/api/admin/unlock"):
+            if u["role"] != "admin": return JSONResponse({"detail": "Admin only"}, 403)
+            if not await run_in_threadpool(admin_ok, u, req.cookies.get("pa", "")):
+                return JSONResponse({"detail": "Admin unlock required"}, 403)
+        req.state.user = u
     return await call_next(req)
 
-class Login(BaseModel):
-    pin: str
+class Cred(BaseModel):
+    name: str
+    password: str
+
+@app.post("/api/signup")
+def signup(p: Cred, req: Request):
+    if not ADMIN_PW: raise HTTPException(400, "Accounts are not enabled")
+    name = p.name.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_.]{3,30}", name): raise HTTPException(400, "Username: 3-30 letters, numbers, _ or .")
+    if len(p.password) < 6: raise HTTPException(400, "Password must be at least 6 characters")
+    ip = ip_of(req); n, t0 = signups.get(ip, (0, time.time()))
+    if time.time() - t0 > 3600: n, t0 = 0, time.time()
+    if n >= 5: raise HTTPException(429, "Too many requests. Try later")
+    signups[ip] = (n + 1, t0)
+    with eng.begin() as c:
+        if c.execute(select(usr.c.id).where(usr.c.name == name)).first(): raise HTTPException(400, "Username taken")
+        auto = load(c)["auto_viewer"] > 0  # admin switch: new sign-ups get view-only access straight away
+        c.execute(insert(usr).values(name=name, pw=hpw(p.password), status="approved" if auto else "pending", role="viewer", created=nnow()))
+        alog(c, name, "signup", req, "auto viewer" if auto else "")
+    return {"ok": True, "detail": "Account created. You can log in now (view only)." if auto else "Request sent. Wait for the admin to approve it."}
 
 @app.post("/api/login")
-def login(p: Login, req: Request):
-    ip = (req.headers.get("x-forwarded-for") or req.client.host).split(",")[0].strip()
-    n, t0 = fails.get(ip, (0, time.time()))
+def login(p: Cred, req: Request):
+    ip = ip_of(req); n, t0 = fails.get(ip, (0, time.time()))
     if time.time() - t0 > 900: n, t0 = 0, time.time()
     if n >= 5: raise HTTPException(429, "Too many attempts. Try again in 15 minutes")
-    if PIN and not hmac.compare_digest(p.pin.encode(), PIN.encode()):
-        fails[ip] = (n + 1, t0); raise HTTPException(401, "Wrong PIN")
+    name, err, tok = p.name.strip().lower(), None, None
+    with eng.begin() as c:
+        u = c.execute(select(usr).where(usr.c.name == name)).mappings().first()
+        ok = vpw(p.password, u["pw"] if u else DUMMY) and u is not None
+        if not ok: err = (401, "Wrong username or password"); alog(c, name, "login_fail", req)
+        elif u["status"] != "approved":
+            err = (403, "Waiting for admin approval" if u["status"] == "pending" else "Access revoked by admin"); alog(c, name, "login_blocked", req, u["status"])
+        else:
+            c.execute(update(usr).where(usr.c.id == u["id"]).values(last_login=nnow(), last_seen=nnow()))
+            alog(c, name, "login", req); tok = mk_token(u)
+    if err:
+        if err[0] == 401: fails[ip] = (n + 1, t0)
+        raise HTTPException(*err)
     fails.pop(ip, None)
     r = JSONResponse({"ok": True})
-    r.set_cookie("pt", token(), max_age=30 * 86400, httponly=True, samesite="lax",
-                 secure=req.headers.get("x-forwarded-proto") == "https")
+    r.set_cookie("pt", tok, max_age=30 * 86400, httponly=True, samesite="lax", secure=req.headers.get("x-forwarded-proto") == "https")
     return r
 
 @app.post("/api/logout")
-def logout():
-    r = JSONResponse({"ok": True}); r.delete_cookie("pt"); return r
+def logout(req: Request):
+    u = getattr(req.state, "user", None)
+    if u:
+        with eng.begin() as c: alog(c, u["name"], "logout", req)
+    r = JSONResponse({"ok": True}); r.delete_cookie("pt"); r.delete_cookie("pa"); return r
+
+@app.get("/api/me")
+def me(req: Request):
+    u = getattr(req.state, "user", None)
+    return dict(name=u["name"], role=u["role"]) if u else dict(name="", role="none")
+
+def need_admin(req):
+    u = getattr(req.state, "user", None)
+    if not u or u["role"] != "admin": raise HTTPException(403, "Admin only")
+    return u
+
+class Pw(BaseModel):
+    password: str
+
+@app.post("/api/admin/unlock")
+def adm_unlock(p: Pw, req: Request):
+    u = need_admin(req); ip = "adm" + ip_of(req); n, t0 = fails.get(ip, (0, time.time()))
+    if time.time() - t0 > 900: n, t0 = 0, time.time()
+    if n >= 5: raise HTTPException(429, "Too many attempts. Try again in 15 minutes")
+    with eng.begin() as c:
+        row = c.execute(select(usr.c.pw).where(usr.c.id == u["id"])).first()
+        ok = bool(row) and vpw(p.password, row[0])
+        alog(c, u["name"], "admin_unlock" if ok else "admin_unlock_fail", req)
+    if not ok: fails[ip] = (n + 1, t0); raise HTTPException(403, "Wrong admin password")
+    fails.pop(ip, None); exp = int(time.time()) + 600
+    r = JSONResponse({"ok": True})
+    r.set_cookie("pa", f'{u["id"]}.{exp}.{sig(u["id"], exp, "A" + row[0])}', max_age=600, httponly=True,
+                 samesite="lax", secure=req.headers.get("x-forwarded-proto") == "https")
+    return r
+
+class Flag(BaseModel):
+    on: bool
+
+@app.get("/api/admin/auto_viewer")
+def adm_auto_get(req: Request):
+    need_admin(req)
+    with eng.begin() as c: return {"on": load(c)["auto_viewer"] > 0}
+
+@app.post("/api/admin/auto_viewer")
+def adm_auto_set(p: Flag, req: Request):
+    me_ = need_admin(req)
+    with lock, eng.begin() as c:
+        s = sync(c); s["auto_viewer"] = 1.0 if p.on else 0.0; save(c, s)
+        alog(c, me_["name"], "auto_viewer", req, "on" if p.on else "off")
+    return {"on": p.on}
+
+@app.get("/api/admin/users")
+def adm_users(req: Request):
+    need_admin(req); f = lambda v: str(v)[:16] if v else ""
+    with eng.begin() as c:
+        return [dict(id=u["id"], name=u["name"], status=u["status"], role=u["role"], created=f(u["created"]),
+                     last_login=f(u["last_login"]), last_seen=f(u["last_seen"]))
+                for u in c.execute(select(usr).order_by(usr.c.id)).mappings().all()]
+
+@app.get("/api/admin/log")
+def adm_log(req: Request):
+    need_admin(req)
+    with eng.begin() as c:
+        return [dict(ts=str(x["ts"])[:16], uname=x["uname"], event=x["event"], ip=x["ip"], ua=x["ua"], note=x["note"])
+                for x in c.execute(select(acl).order_by(acl.c.id.desc()).limit(100)).mappings().all()]
+
+class RoleBody(BaseModel):
+    role: Literal["viewer", "editor"] = "viewer"
+
+@app.post("/api/admin/users/{uid}/{act}")
+def adm_act(uid: int, act: str, req: Request, p: Optional[RoleBody] = None):
+    me_ = need_admin(req); role = p.role if p else "viewer"
+    if act not in ("approve", "revoke", "role"): raise HTTPException(404, "Unknown action")
+    with eng.begin() as c:
+        u = c.execute(select(usr).where(usr.c.id == uid)).mappings().first()
+        if not u: raise HTTPException(404, "User not found")
+        if u["role"] == "admin": raise HTTPException(400, "Admin account can't be changed here")
+        v = dict(status="revoked") if act == "revoke" else dict(role=role) if act == "role" else dict(status="approved", role=role)
+        c.execute(update(usr).where(usr.c.id == uid).values(**v))
+        alog(c, me_["name"], act, req, u["name"] + (" -> " + role if act != "revoke" else ""))
+    return adm_users(req)
 
 def safe(v):  # stop spreadsheet formula injection
     v = "" if v is None else str(v)
@@ -201,6 +378,7 @@ def export(kind: str = "tx"):
 
 @app.on_event("startup")
 def boot():
+    ensure_admin()
     with lock, eng.begin() as c: backfill(c); sync(c)
 
 @app.get("/api/state")
