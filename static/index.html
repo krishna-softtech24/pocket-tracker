@@ -29,8 +29,15 @@ details details{margin-left:12px}
 .acts button{padding:4px 10px;font-size:13px}.acts select{width:auto;max-width:96px;padding:4px}
 .rb{background:var(--a)}.pb{background:var(--g)}.gb{background:#6b7280}.db{background:var(--r)}button:disabled{opacity:.35}
 .sq{text-align:center;margin:8px 0}.pk{display:flex;flex-wrap:wrap;gap:6px;width:100%}.pk select{flex:1 1 130px;min-width:0}.hint{width:100%;color:var(--m);font-size:12px}
+.ro form:not(#lgf),.ro .acts,.ro #rows button,.ro .card:has(#rb),.ro .card:has(#rf){display:none}
+.ed .card:has(#sf),.ed .card:has(#rb),.ed .card:has(#rf){display:none}
+.ro #rob{display:block!important}
 </style></head><body>
-<div id="lg"><form id="lgf" class="card" style="min-width:260px;display:block"><h2>🔒 Enter PIN</h2><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="PIN" required style="width:100%;margin-bottom:8px"><button style="width:100%">Open</button><div id="lgerr" class="neg" style="margin-top:6px"></div></form></div>
+<div id="lg"><form id="lgf" class="card" style="width:min(92vw,320px);display:block"><h2>🔒 Sign in</h2>
+<input id="lgu" placeholder="Username" autocomplete="username" required style="width:100%;margin-bottom:8px">
+<input id="pin" type="password" placeholder="Password" autocomplete="current-password" required style="width:100%;margin-bottom:8px">
+<button style="width:100%">Login</button><button type="button" id="su" class="gb" style="width:100%;margin-top:6px">Request access (new account)</button>
+<div id="lgerr" class="neg" style="margin-top:6px"></div></form></div>
 <button id="hb">☰</button>
 <h1>💰 Pocket Money Tracker</h1>
 <div id="dw"><div id="dwb"></div><aside>
@@ -39,6 +46,11 @@ details details{margin-left:12px}
 <form id="sf"><input id="target" type="number" step="1" min="0" placeholder="Savings target T">
 <label style="align-self:center"><input id="lock" type="checkbox" style="min-width:0"> Block expenses until eligible</label>
 <button>Save</button></form></div>
+<div class="card" style="margin-bottom:12px"><h2>Account</h2><div id="who" style="margin-bottom:8px"></div><button id="lo2" class="gb">Logout</button></div>
+<details id="adm" class="card" style="display:none;margin-bottom:12px"><summary>Admin: users &amp; access</summary>
+<label style="display:block;margin:8px 0"><input type="checkbox" id="autov" style="min-width:0"> Let new sign-ups in automatically as view-only Viewers</label>
+<h2 style="font-size:14px;margin:8px 0 4px">Users</h2><div id="ulist"></div>
+<h2 style="font-size:14px;margin:10px 0 4px">Access log (latest 100, IST)</h2><div id="alog" style="max-height:260px;overflow:auto;font-size:12px"></div></details>
 <details id="ocsec" class="card"><summary>Objective Expense</summary>
 <div class="card sq"><small>Objective Expense Collection</small><b id="ocpool">₹0.00</b><small>Active reserved items: <span id="ocact">₹0.00</span></small></div>
 <div id="ocerr" class="neg" style="min-height:18px"></div>
@@ -48,6 +60,7 @@ details details{margin-left:12px}
 <select id="ocm3"><option value="date">Due date</option><option value="monthly">Monthly date</option><option value="days">Day countdown</option></select><input id="ocv3" type="date" required><button>+ Item</button></form>
 <div id="octree" style="margin-top:8px"></div>
 </details></aside></div>
+<div id="rob" class="card" style="display:none;margin-bottom:12px">👁 View only: you can look through everything but not change anything. Ask the admin for edit access.</div>
 <div class="grid" id="cards"></div>
 <div class="card" style="margin-bottom:12px"><h2>Add transaction</h2>
 <form id="f"><select id="type" onchange="pot.style.display=this.value=='opening'?'':'none'"><option value="expense">Expense</option><option value="inflow">Inflow</option><option value="locked_expense">Expense from Locked Savings</option><option value="opening">Starting balance (not inflow)</option></select>
@@ -65,10 +78,15 @@ details details{margin-left:12px}
 <footer><a href="/api/export.csv">⬇ History CSV</a> · <a href="/api/export.csv?kind=monthly">⬇ Monthly CSV</a> · <a href="#" id="lo">Logout</a></footer>
 <script>
 const $=id=>document.getElementById(id),fmt=n=>(n<0?'-':'')+'₹'+Math.abs(n).toFixed(2);
-async function api(p,m='GET',b){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b&&JSON.stringify(b)});if(r.status===401){showLogin();throw new Error('')}const j=await r.json();if(!r.ok)throw new Error(j.detail||'Error');return j}
+async function api(p,m='GET',b,retry=true){const r=await fetch('/api/'+p,{method:m,headers:{'Content-Type':'application/json'},body:b&&JSON.stringify(b)});if(r.status===401){showLogin();throw new Error('')}const j=await r.json();
+ if(r.status===403&&j.detail==='Admin unlock required'&&retry){const pw=prompt('Admin password required to continue:');if(pw){await api('admin/unlock','POST',{password:pw},false);return api(p,m,b,false)}}
+ if(!r.ok)throw new Error(j.detail||'Error');return j}
 let first=true;
-function showLogin(){$('lg').style.display='flex';$('pin').focus()}
-$('lgf').onsubmit=async e=>{e.preventDefault();const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:$('pin').value})});const j=await r.json();if(r.ok){$('lg').style.display='none';$('pin').value='';$('lgerr').textContent='';first=true;run(()=>api('state'));ocLoad()}else $('lgerr').textContent=j.detail||'Error'};
+function showLogin(){$('lg').style.display='flex';$('lgu').focus()}
+const cred=()=>({name:$('lgu').value,password:$('pin').value});
+async function auth(path){const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cred())});const j=await r.json();$('lgerr').className=r.ok?'ok':'neg';$('lgerr').textContent=typeof j.detail=='string'?j.detail:(r.ok?'':'Check username and password');return r.ok&&path=='login'}
+$('lgf').onsubmit=async e=>{e.preventDefault();if(await auth('login')){$('lg').style.display='none';$('pin').value='';$('lgerr').textContent='';first=true;run(()=>api('state'));ocLoad();meLoad()}};
+$('su').onclick=()=>{if($('lgu').value&&$('pin').value)auth('signup');else{$('lgerr').className='neg';$('lgerr').textContent='Enter username and password'}};
 $('lo').onclick=async e=>{e.preventDefault();await fetch('/api/logout',{method:'POST'});location.reload()};
 function render(d){
  const pct=Math.min(100,d.savings_needed?d.savings_total/d.savings_needed*100:100);
@@ -142,5 +160,21 @@ $('ocf1').onsubmit=e=>{e.preventDefault();ocRun(async()=>{await oc('oc/node','PO
 $('ocf2').onsubmit=e=>{e.preventDefault();ocRun(async()=>{if(!P2.get())throw new Error('Select a category first');await oc('oc/node','POST',{parent:P2.get(),name:$('ocn2').value});$('ocn2').value=''})};
 $('ocm3').onchange=()=>{const m=$('ocm3').value,v=$('ocv3');v.value='';v.type=m=='date'?'date':'number';v.placeholder=m=='monthly'?'Day of month 1-31':'Days';v.min=1;v.max=m=='monthly'?31:''};
 $('ocf3').onsubmit=e=>{e.preventDefault();const m=$('ocm3').value,v=$('ocv3').value;ocRun(async()=>{if(!P3.get())throw new Error('Select a category first');await oc('oc/item','POST',{sub:P3.get(),name:$('ocn3').value,amount:+$('oca3').value,mode:m,day:m=='monthly'?+v:1,days:m=='days'?+v:0,due:m=='date'?v:''});$('ocn3').value='';$('oca3').value='';$('ocv3').value=''})};
-run(()=>api('state'));ocLoad();setInterval(()=>{api('state').then(render).catch(()=>{});ocLoad()},60000);
+let me={role:'none'};
+async function meLoad(){try{me=await api('me');$('who').textContent=me.name?'Signed in as '+me.name+' ('+me.role+')':'Login is not enabled';$('adm').style.display=me.role=='admin'?'':'none';document.body.className=me.role=='admin'||me.role=='none'?'':me.role=='editor'?'ed':'ro'}catch(e){}}
+async function admLoad(){try{const u=await api('admin/users'),l=await api('admin/log'),a=await api('admin/auto_viewer');renderAdm(u,l);$('autov').checked=a.on}catch(e){$('ulist').textContent=e.message}}
+$('autov').onchange=()=>api('admin/auto_viewer','POST',{on:$('autov').checked}).catch(e=>{alert(e.message);admLoad()});
+$('adm').ontoggle=()=>{if($('adm').open)admLoad()};
+const tier=r=>r=='admin'?'Tier 1 · Admin':r=='editor'?'Tier 2 · Editor':'Tier 3 · Viewer';
+function renderAdm(users,log){
+ $('ulist').replaceChildren(...users.map(u=>{
+  const acts=el('div',{className:'acts'});
+  if(u.role!='admin'){const sel=el('select',{},el('option',{value:'viewer',textContent:'Viewer'}),el('option',{value:'editor',textContent:'Editor'}));sel.value=u.role=='editor'?'editor':'viewer';
+   if(u.status=='approved')sel.onchange=()=>admAct(u.id,'role',sel.value);acts.append(sel);
+   if(u.status!='approved')acts.append(btn('Approve',()=>admAct(u.id,'approve',sel.value),'pb'));if(u.status!='revoked')acts.append(btn('Revoke',()=>admAct(u.id,'revoke'),'db'))}
+  return el('div',{className:'ir'},el('div',{className:'info'},el('div',{textContent:u.name+' · '+u.status+' · '+tier(u.role)}),el('small',{textContent:'last seen '+(u.last_seen||'never')+' · last login '+(u.last_login||'never')})),acts)}));
+ $('alog').replaceChildren(...log.map(x=>el('div',{textContent:x.ts+' · '+x.uname+' · '+x.event+(x.note?' ('+x.note+')':'')+' · '+x.ip,title:x.ua,style:'padding:3px 0;border-bottom:1px solid var(--b)'})))}
+async function admAct(id,a,role){try{renderAdm(await api('admin/users/'+id+'/'+a,'POST',{role:role||'viewer'}),await api('admin/log'))}catch(e){alert(e.message)}}
+$('lo2').onclick=()=>fetch('/api/logout',{method:'POST'}).then(()=>location.reload());
+run(()=>api('state'));ocLoad();meLoad();setInterval(()=>{api('state').then(render).catch(()=>{});ocLoad()},60000);
 </script></body></html>
